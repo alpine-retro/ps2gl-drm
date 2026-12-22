@@ -1,0 +1,82 @@
+diff --git a/drivers/gpu/drm/gs/gs_fbdev.c b/drivers/gpu/drm/gs/gs_fbdev.c
+index 13753f4ac..e1ecbe23e 100644
+--- a/drivers/gpu/drm/gs/gs_fbdev.c
++++ b/drivers/gpu/drm/gs/gs_fbdev.c
+@@ -24,6 +24,8 @@
+ #include <drm/drm_gem_shmem_helper.h>
+ 
+ #include "gs_drm.h"
++#include "gs_gem.h"
++#include "gs_transfer.h"
+ 
+ void gs_prom_console_disable(void);
+ 
+@@ -33,6 +35,20 @@ void gs_prom_console_disable(void);
+ static struct fb_ops gs_shmem_fb_ops;
+ static struct fb_ops gs_fb_ops;
+ 
++static int gs_fbdev_upload(struct gs_device *gs, struct drm_framebuffer *fb,
++			   const struct drm_clip_rect *clip, int y1, int y2)
++{
++	struct drm_rect rect = {
++		.x1 = clip->x1, .y1 = y1,
++		.x2 = clip->x2, .y2 = y2,
++	};
++
++	if (!fb->obj[0] || !to_gs_gem_obj(fb->obj[0])->vram)
++		return 0;
++
++	return gs_upload_fb(gs, fb, &rect);
++}
++
+ static int gs_fbdev_dirty(struct drm_fb_helper *helper, struct drm_clip_rect *clip)
+ {
+ 	struct gs_device *gs = to_gs_device(helper->dev);
+@@ -46,18 +62,41 @@ static int gs_fbdev_dirty(struct drm_fb_helper *helper, struct drm_clip_rect *cl
+ 	if (!(clip->x1 < clip->x2 && clip->y1 < clip->y2))
+ 		return 0;
+ 
++	/*
++	 * fbcon hands over the whole screen even for a single line of text, and
++	 * every uploaded row costs a GIF transfer, so compare the shadow with
++	 * what the framebuffer already holds and upload only the rows that
++	 * really changed. This cuts a console update from 480 transfers to the
++	 * 16 rows of one text line.
++	 */
+ 	if (gs->fbdev_shadow && shmem->pages) {
++		int run = -1;
++		int err = 0;
++
+ 		dst = page_address(shmem->pages[0]);
+ 		for (y = clip->y1; y < clip->y2; y++) {
+ 			unsigned long off = y * fb->pitches[0] + clip->x1 * bpp;
+-
+-			memcpy(dst + off, (char *)gs->fbdev_shadow + off,
+-			       (clip->x2 - clip->x1) * bpp);
++			size_t len = (clip->x2 - clip->x1) * bpp;
++			bool same = !memcmp(dst + off,
++					    (char *)gs->fbdev_shadow + off, len);
++
++			if (same) {
++				if (run >= 0) {
++					gs_fbdev_upload(gs, fb, clip, run, y);
++					run = -1;
++				}
++				continue;
++			}
++
++			memcpy(dst + off, (char *)gs->fbdev_shadow + off, len);
++			if (run < 0)
++				run = y;
+ 		}
+-	}
++		if (run >= 0)
++			err = gs_fbdev_upload(gs, fb, clip, run, clip->y2);
+ 
+-	if (fb->funcs->dirty)
+-		return fb->funcs->dirty(fb, NULL, 0, 0, clip, 1);
++		return err;
++	}
+ 
+ 	return 0;
+ }

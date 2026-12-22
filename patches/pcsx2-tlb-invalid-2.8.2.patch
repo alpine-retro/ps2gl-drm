@@ -1,0 +1,83 @@
+diff -Nur a/pcsx2/R5900.cpp b/pcsx2/R5900.cpp
+--- a/pcsx2/R5900.cpp	2026-11-30 08:19:22.134053877 +0800
++++ b/pcsx2/R5900.cpp	2026-11-30 08:19:22.146054184 +0800
+@@ -91,8 +91,15 @@
+ 	CBreakPoints::ClearSkipFirst();
+ }
+ 
++static __ri void cpuExceptionVectored(u32 code, u32 bd, u32 forced_offset);
++
+ __ri void cpuException(u32 code, u32 bd)
+ {
++	cpuExceptionVectored(code, bd, ~0u);
++}
++
++static __ri void cpuExceptionVectored(u32 code, u32 bd, u32 forced_offset)
++{
+ 	bool errLevel2, checkStatus;
+ 	u32 offset = 0;
+ 
+@@ -135,6 +142,9 @@
+ 			Console.Error("Unknown Level 2 Exception!! Cause %x", code);
+ 	}
+ 
++	if (forced_offset != ~0u)
++		offset = forced_offset;
++
+ 	if (cpuRegs.CP0.n.Status.b.EXL == 0)
+ 	{
+ 		cpuRegs.CP0.n.Status.b.EXL = 1;
+@@ -164,6 +174,25 @@
+ 	cpuUpdateOperationMode();
+ }
+ 
++// Real R5900 hardware raises TLB Invalid (vector 0x180) instead of a second
++// refill when a matching TLB entry exists but its V bit is clear - the state a
++// refill handler leaves behind after installing a not-present PTE.  Linux needs
++// that second exception to reach do_page_fault()/vmalloc_fault().
++static bool cpuTlbEntryInvalid(u32 addr)
++{
++	for (int i = 0; i < 48; i++)
++	{
++		if (tlb[i].Mask() != 0) // only 4K pages are modelled here
++			continue;
++		if (tlb[i].VPN2() != (addr & 0xffffe000))
++			continue;
++
++		return !((addr & 0x1000) ? tlb[i].EntryLo1.V : tlb[i].EntryLo0.V);
++	}
++
++	return false;
++}
++
+ void cpuTlbMiss(u32 addr, u32 bd, u32 excode)
+ {
+ 	// Avoid too much spamming on the interpreter
+@@ -178,7 +207,7 @@
+ 	cpuRegs.CP0.n.EntryHi = (addr & 0xFFFFE000) | (cpuRegs.CP0.n.EntryHi & 0x1FFF);
+ 
+ 	cpuRegs.pc -= 4;
+-	cpuException(excode, bd);
++	cpuExceptionVectored(excode, bd, cpuTlbEntryInvalid(addr) ? 0x180 : ~0u);
+ }
+ 
+ void cpuTlbMissR(u32 addr, u32 bd) {
+diff -Nur a/pcsx2/COP0.cpp b/pcsx2/COP0.cpp
+--- a/pcsx2/COP0.cpp	2026-11-30 11:15:41.900606724 +0800
++++ b/pcsx2/COP0.cpp	2026-11-30 11:44:32.368864647 +0800
+@@ -452,6 +452,15 @@
+ 
+ 		UnmapTLB(tlb[j], j);
+ 		WriteTLB(j);
++
++		// The R5900's Random register decrements on every TLBWR and wraps back
++		// to 47 when it would drop below Wired.  PCSX2 kept it frozen at 0,
++		// so every refill overwrote TLB entry 0 and any two pages being faulted
++		// in turn evicted each other forever (EE Linux demand paging livelock).
++		u32 newrand = (j == 0) ? 47u : ((u32)j - 1u);
++		if (newrand < (cpuRegs.CP0.n.Wired & 0x3fu))
++			newrand = 47u;
++		cpuRegs.CP0.n.Random = newrand;
+ 	}
+ 
+ 	void TLBP()

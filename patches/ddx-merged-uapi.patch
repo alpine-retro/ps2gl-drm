@@ -1,0 +1,512 @@
+diff --git a/README.md b/README.md
+index 2d25ad6..0ad0413 100644
+--- a/README.md
++++ b/README.md
+@@ -14,7 +14,7 @@ so every pixmap is owned by this driver:
+ 
+ | EXA hook | GS operation |
+ | --- | --- |
+-| `PrepareSolid` / `Solid` | `DRM_GS_OP_SOLID`, a triangle strip filling a rectangle |
++| `PrepareSolid` / `Solid` | `DRM_GS_OP_SOLID` through the `DRM_GS_ACCEL` ioctl |
+ | `PrepareCopy` / `Copy` | `DRM_GS_OP_COPY`, a local-to-local BLT with overlap-safe `TRXPOS.DIR` |
+ | `UploadToScreen` | `DRM_GS_OP_UPLOAD` over the GIF |
+ | `DownloadFromScreen` | `DRM_GS_OP_DOWNLOAD` over VIF1 |
+@@ -36,7 +36,11 @@ visible.
+ * A fixed mode taken from the connector's mode list (the gs-drm
+   connector offers 576x460 PAL and 640x480 among others).  The screen
+   framebuffer is a scanout BO, set with `drmModeSetCrtc`; there is no
+-  page flipping, so updates appear at the next block handler run.
++  page flipping, so updates appear at the next block handler run.  The
++  screen BO is bound as `DRM_GS_RESOURCE_SCANOUT`, so the kernel treats
++  it as GPU-resident and never re-uploads it behind the driver's back;
++  the driver seeds it once at start-up and every later flush goes
++  through `DRM_GS_OP_UPLOAD`.
+ * 640x480x32 needs about 1.2 MB of the 4 MB GS local memory; larger
+   modes may not fit together with offscreen pixmaps.
+ * `DRM_GS_OP_SPRITE` and `DRM_GS_OP_DRAW` are reserved in the UAPI but
+@@ -58,24 +62,34 @@ loops, so every object must be assembled with the GNU as workaround
+ 
+ ## Kernel side
+ 
+-`kernel/0001-drm-gs-2d-accel.patch` contains the kernel changes:
++The driver speaks the merged `gs-drm` interface in `/shared/linux-mips`
++(commit `78973b0e5`, branch `ps2-7.4-port`):
+ 
+-* `include/uapi/drm/gs_drm.h`: `DRM_GS_BIND` and an op-based
+-  `DRM_GS_SUBMIT` (`UPLOAD`, `DOWNLOAD`, `COPY`, `SOLID`), plus
+-  `GET_PARAM` for VRAM size and scanout geometry.
+-* `drivers/gpu/drm/gs/gs_accel.c`: GIF packet building, solid fills,
+-  BLTs, host transfers and the VIF1 download path.
+-* `gs_ioctl.c`, `gs_gem.h`, `gs_vram.c`, `gs_drm.c`, `gs_plane.c`,
+-  `gs_transfer.c`: bind ioctl, per-buffer geometry, scanout handling and
+-  serialisation of the shared GIF packet buffer.
++* `DRM_GS_RESOURCE_CREATE` (0x03) binds a GEM buffer to GS local memory
++  and returns `vram_offset`/`vram_size`; `DRM_GS_RESOURCE_SCANOUT` marks
++  the screen buffer GPU-resident.
++* `DRM_GS_ACCEL` (0x05) carries the two-dimensional operations
++  (`UPLOAD`, `DOWNLOAD`, `COPY`, `SOLID`) with the 12-field layout this
++  driver was written against.  The operation is synchronous: GS local
++  memory holds the result when the ioctl returns.
++* `DRM_GS_GET_PARAM` for VRAM size and scanout geometry.  `SUBMIT`
++  (0x02, three-dimensional display lists), `WAIT_SEQ` (0x06) and
++  `BO_MARK` (0x07) are mirrored in `src/ps2_drm.h` for the planned GLX
++  work but unused here.
+ 
+-The patch is relative to the gs-drm working tree as of the snapshot in
+-`/shared/gs-baseline-1335` (13:35), not to upstream `HEAD`; the merged
+-result lives in `/shared/linux-mips-2d`.  Apply it on top of that state:
++The older op-based UAPI (`DRM_GS_BIND`, an `op` field in
++`DRM_GS_SUBMIT`) only exists in `/shared/linux-mips-2d`; this driver no
++longer speaks it.  `kernel/0001-drm-gs-2d-accel.patch` is kept as the
++historical patch that UAPI came from.
++
++### Building on this machine
++
++The X headers come from an unpacked `xserver-xorg-dev` package under
++`/tmp/xorgdev`, which does not pull in pixman, so the include path has to
++be given explicitly:
+ 
+ ```sh
+-cd /shared/linux-mips-2d
+-git apply /shared/xf86-video-ps2/kernel/0001-drm-gs-2d-accel.patch
++make CPPFLAGS="-I/usr/include/pixman-1"
+ ```
+ 
+ Build the module (the PS2 toolchain needs the `elf32lr5900` emulation):
+diff --git a/src/ps2_driver.c b/src/ps2_driver.c
+index 113ee75..33f58fb 100644
+--- a/src/ps2_driver.c
++++ b/src/ps2_driver.c
+@@ -386,13 +386,21 @@ static ps2_pixmap *ps2_screen_create(ps2_driver *ps2)
+ 		return NULL;
+ 	}
+ 
+-	if (ps2_drm_bind(ps2->fd, pix, DRM_GS_BIND_SCANOUT)) {
++	if (ps2_drm_bind(ps2->fd, pix, DRM_GS_RESOURCE_SCANOUT)) {
+ 		xf86DrvMsg(pScrn->scrnIndex, X_ERROR,
+ 			   "failed to bind the screen buffer\n");
+ 		ps2_screen_destroy(ps2, pix);
+ 		return NULL;
+ 	}
+ 
++	/*
++	 * A resident scanout buffer is never uploaded by the kernel again, so
++	 * seed GS local memory here before the mode is set; the shadow copy is
++	 * the zeroed buffer we just allocated.
++	 */
++	pix->cpu_dirty = TRUE;
++	ps2_sync_to_gpu(ps2, pix);
++
+ 	if (ps2_drm_fb_create(ps2->fd, pix->handle, pix->width, pix->height,
+ 			      pix->pitch, &pix->fb_id)) {
+ 		xf86DrvMsg(pScrn->scrnIndex, X_ERROR,
+diff --git a/src/ps2_drm.c b/src/ps2_drm.c
+index bd8a43f..12b6c0f 100644
+--- a/src/ps2_drm.c
++++ b/src/ps2_drm.c
+@@ -40,18 +40,19 @@ int ps2_drm_get_param(int fd, uint32_t param, uint32_t *value)
+ 
+ int ps2_drm_bind(int fd, struct ps2_pixmap *pix, uint32_t flags)
+ {
+-	struct drm_gs_bind args;
++	struct drm_gs_resource_create args;
+ 	int err;
+ 
+ 	memset(&args, 0, sizeof(args));
+-	args.handle = pix->handle;
++	args.bo_handle = pix->handle;
+ 	args.flags = flags;
+-	args.psm = pix->psm;
+ 	args.width = pix->width;
+ 	args.height = pix->height;
++	args.psm = pix->psm;
++	/* tbw is derived from the pitch, which is the authoritative stride. */
+ 	args.pitch = pix->pitch;
+ 
+-	err = ioctl(fd, DRM_IOCTL_GS_BIND, &args);
++	err = ioctl(fd, DRM_IOCTL_GS_RESOURCE_CREATE, &args);
+ 	if (err)
+ 		return -errno;
+ 
+@@ -63,9 +64,14 @@ int ps2_drm_bind(int fd, struct ps2_pixmap *pix, uint32_t flags)
+ 	return 0;
+ }
+ 
+-int ps2_drm_submit(int fd, struct drm_gs_submit *submit)
++/*
++ * Two-dimensional operations are synchronous in this kernel: the DMA
++ * transfer has completed when the ioctl returns, so the caller's idea of
++ * which copy is current can be updated without a separate fence.
++ */
++int ps2_drm_accel(int fd, struct drm_gs_accel *accel)
+ {
+-	int err = ioctl(fd, DRM_IOCTL_GS_SUBMIT, submit);
++	int err = ioctl(fd, DRM_IOCTL_GS_ACCEL, accel);
+ 
+ 	return err ? -errno : 0;
+ }
+diff --git a/src/ps2_drm.h b/src/ps2_drm.h
+index d854883..59a314c 100644
+--- a/src/ps2_drm.h
++++ b/src/ps2_drm.h
+@@ -2,7 +2,8 @@
+  * PlayStation 2 Graphics Synthesizer DRM interface
+  *
+  * This is a user-space copy of the kernel UAPI in
+- * include/uapi/drm/gs_drm.h, plus the small ioctl helpers the driver uses.
++ * include/uapi/drm/gs_drm.h (commit 78973b0e5, the merged interface),
++ * plus the small ioctl helpers the driver uses.
+  */
+ 
+ #ifndef PS2_DRM_H
+@@ -13,8 +14,12 @@
+ 
+ #define DRM_GS_GET_PARAM	0x00
+ #define DRM_GS_WAIT_BO		0x01
+-#define DRM_GS_SUBMIT	0x02
+-#define DRM_GS_BIND		0x03
++#define DRM_GS_SUBMIT		0x02
++#define DRM_GS_RESOURCE_CREATE	0x03
++#define DRM_GS_RESOURCE_DESTROY	0x04
++#define DRM_GS_ACCEL		0x05
++#define DRM_GS_WAIT_SEQ		0x06
++#define DRM_GS_BO_MARK		0x07
+ 
+ enum drm_gs_param {
+ 	DRM_GS_PARAM_VRAM_SIZE		= 0,
+@@ -23,6 +28,8 @@ enum drm_gs_param {
+ 	DRM_GS_PARAM_SCANOUT_WIDTH	= 3,
+ 	DRM_GS_PARAM_SCANOUT_HEIGHT	= 4,
+ 	DRM_GS_PARAM_SCANOUT_FOURCC	= 5,
++	DRM_GS_PARAM_VU1		= 6,
++	DRM_GS_PARAM_SEQUENCE		= 7,
+ };
+ 
+ enum drm_gs_opcode {
+@@ -46,20 +53,64 @@ struct drm_gs_get_param {
+ 	uint32_t value;
+ };
+ 
+-struct drm_gs_bind {
++struct drm_gs_wait_bo {
+ 	uint32_t handle;
++	uint32_t pad;
++	uint64_t timeout_ns;
++};
++
++/**
++ * struct drm_gs_resource_create - bind a GEM buffer to GS local memory
++ *
++ * The driver allocates a page-aligned GS local-memory block wide enough
++ * for @pitch and tall enough for @height.  Binding a buffer a second time
++ * with the same geometry only queries the allocation.
++ */
++struct drm_gs_resource_create {
++	uint32_t bo_handle;
+ 	uint32_t flags;
+-	uint32_t psm;
+ 	uint32_t width;
+ 	uint32_t height;
++	uint32_t psm;
++	uint32_t tbw;
+ 	uint32_t pitch;
++	uint32_t clut_psm;
++	uint32_t clut_entries;
+ 	uint32_t vram_offset;
+ 	uint32_t vram_size;
+ };
+ 
+-#define DRM_GS_BIND_SCANOUT	(1 << 0)
++/* The buffer is GPU-resident: do not upload it on plane updates. */
++#define DRM_GS_RESOURCE_SCANOUT		(1 << 0)
+ 
++/**
++ * struct drm_gs_submit - validated GIF display-list submission
++ *
++ * Used for three-dimensional rendering; the driver patches the TEX0 and
++ * BITBLTBUF markers with the resource addresses and binds FRAME and ZBUF
++ * from @target_handle and @zbuf_handle.
++ */
+ struct drm_gs_submit {
++	uint32_t cmd_handle;
++	uint32_t cmd_offset;
++	uint32_t cmd_qwords;
++	uint32_t res_count;
++	uint64_t res_handles;
++	uint32_t flags;
++	uint32_t sequence;
++	uint32_t target_handle;
++	uint32_t zbuf_handle;
++};
++
++#define DRM_GS_SUBMIT_SYNC		(1 << 0)
++
++/**
++ * struct drm_gs_accel - validated two-dimensional drawing operation
++ *
++ * A synchronous operation: when the ioctl returns, GS local memory holds
++ * the result.
++ */
++struct drm_gs_accel {
+ 	uint32_t op;
+ 	uint32_t flags;
+ 	uint32_t bo_handle;
+@@ -74,22 +125,45 @@ struct drm_gs_submit {
+ 	uint32_t dir;
+ };
+ 
++struct drm_gs_wait_seq {
++	uint32_t sequence;
++	uint32_t pad;
++	uint64_t timeout_ns;
++};
++
++struct drm_gs_bo_mark {
++	uint32_t handle;
++	uint32_t flags;
++};
++
++#define DRM_GS_BO_GPU_RESIDENT		(1 << 0)
++#define DRM_GS_BO_CPU_DIRTY		(1 << 1)
++
++/* GS pixel storage modes, matching enum gs_psm in uapi/asm/gs.h. */
+ #define DRM_GS_PSM_CT32		0x00
+ #define DRM_GS_PSM_CT16		0x02
++#define DRM_GS_PSM_Z32		0x30
++#define DRM_GS_PSM_Z24		0x31
+ 
+ #define DRM_IOCTL_GS_GET_PARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_GET_PARAM, \
+ 					 struct drm_gs_get_param)
+ #define DRM_IOCTL_GS_SUBMIT	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_SUBMIT, \
+ 					 struct drm_gs_submit)
+-#define DRM_IOCTL_GS_BIND	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_BIND, \
+-					 struct drm_gs_bind)
++#define DRM_IOCTL_GS_RESOURCE_CREATE \
++				DRM_IOWR(DRM_COMMAND_BASE + \
++					 DRM_GS_RESOURCE_CREATE, \
++					 struct drm_gs_resource_create)
++#define DRM_IOCTL_GS_ACCEL	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_ACCEL, \
++					 struct drm_gs_accel)
++#define DRM_IOCTL_GS_WAIT_SEQ	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_WAIT_SEQ, \
++					 struct drm_gs_wait_seq)
+ 
+ struct ps2_pixmap;
+ 
+ int ps2_drm_open(const char *device);
+ int ps2_drm_get_param(int fd, uint32_t param, uint32_t *value);
+ int ps2_drm_bind(int fd, struct ps2_pixmap *pix, uint32_t flags);
+-int ps2_drm_submit(int fd, struct drm_gs_submit *submit);
++int ps2_drm_accel(int fd, struct drm_gs_accel *accel);
+ int ps2_drm_fb_create(int fd, uint32_t handle, uint32_t width,
+ 		      uint32_t height, uint32_t pitch, uint32_t *fb_id);
+ 
+diff --git a/src/ps2_exa.c b/src/ps2_exa.c
+index 10c85f2..269abda 100644
+--- a/src/ps2_exa.c
++++ b/src/ps2_exa.c
+@@ -29,38 +29,38 @@ ps2_pixmap *ps2_pixmap_of(PixmapPtr pPixmap)
+ /* Make the shadow copy match GS local memory. */
+ void ps2_sync_to_cpu(ps2_driver *ps2, ps2_pixmap *pix)
+ {
+-	struct drm_gs_submit submit;
++	struct drm_gs_accel accel;
+ 
+ 	if (!pix || !pix->bound || !pix->vram_dirty)
+ 		return;
+ 
+-	memset(&submit, 0, sizeof(submit));
+-	submit.op = DRM_GS_OP_DOWNLOAD;
+-	submit.bo_handle = pix->handle;
+-	submit.src_x = 0;
+-	submit.src_y = 0;
+-	submit.width = pix->width;
+-	submit.height = pix->height;
++	memset(&accel, 0, sizeof(accel));
++	accel.op = DRM_GS_OP_DOWNLOAD;
++	accel.bo_handle = pix->handle;
++	accel.src_x = 0;
++	accel.src_y = 0;
++	accel.width = pix->width;
++	accel.height = pix->height;
+ 
+-	if (ps2_drm_submit(ps2->fd, &submit) == 0)
++	if (ps2_drm_accel(ps2->fd, &accel) == 0)
+ 		pix->vram_dirty = FALSE;
+ }
+ 
+ /* Make GS local memory match the shadow copy. */
+ void ps2_sync_to_gpu(ps2_driver *ps2, ps2_pixmap *pix)
+ {
+-	struct drm_gs_submit submit;
++	struct drm_gs_accel accel;
+ 
+ 	if (!pix || !pix->bound || !pix->cpu_dirty)
+ 		return;
+ 
+-	memset(&submit, 0, sizeof(submit));
+-	submit.op = DRM_GS_OP_UPLOAD;
+-	submit.bo_handle = pix->handle;
+-	submit.width = pix->width;
+-	submit.height = pix->height;
++	memset(&accel, 0, sizeof(accel));
++	accel.op = DRM_GS_OP_UPLOAD;
++	accel.bo_handle = pix->handle;
++	accel.width = pix->width;
++	accel.height = pix->height;
+ 
+-	if (ps2_drm_submit(ps2->fd, &submit) == 0) {
++	if (ps2_drm_accel(ps2->fd, &accel) == 0) {
+ 		pix->cpu_dirty = FALSE;
+ 		pix->vram_dirty = TRUE;
+ 	}
+@@ -182,7 +182,7 @@ static void ps2_solid(PixmapPtr pPixmap, int x1, int y1, int x2, int y2)
+ {
+ 	ps2_driver *ps2 = PS2PTR(pPixmap->drawable.pScreen);
+ 	ps2_pixmap *pix = ps2->solid_dst;
+-	struct drm_gs_submit submit;
++	struct drm_gs_accel accel;
+ 	int err;
+ 
+ 	if (!pix)
+@@ -199,16 +199,16 @@ static void ps2_solid(PixmapPtr pPixmap, int x1, int y1, int x2, int y2)
+ 	if (x1 >= x2 || y1 >= y2)
+ 		return;
+ 
+-	memset(&submit, 0, sizeof(submit));
+-	submit.op = DRM_GS_OP_SOLID;
+-	submit.bo_handle = pix->handle;
+-	submit.x = x1;
+-	submit.y = y1;
+-	submit.width = x2 - x1;
+-	submit.height = y2 - y1;
+-	submit.color = ps2->solid_color;
++	memset(&accel, 0, sizeof(accel));
++	accel.op = DRM_GS_OP_SOLID;
++	accel.bo_handle = pix->handle;
++	accel.x = x1;
++	accel.y = y1;
++	accel.width = x2 - x1;
++	accel.height = y2 - y1;
++	accel.color = ps2->solid_color;
+ 
+-	err = ps2_drm_submit(ps2->fd, &submit);
++	err = ps2_drm_accel(ps2->fd, &accel);
+ 	if (err) {
+ 		ps2_fill_rect(pix, x1, y1, x2, y2, ps2->solid_color);
+ 		pix->cpu_dirty = TRUE;
+@@ -252,7 +252,7 @@ static void ps2_copy(PixmapPtr pDst, int srcX, int srcY, int dstX, int dstY,
+ 	ps2_driver *ps2 = PS2PTR(pDst->drawable.pScreen);
+ 	ps2_pixmap *dst = ps2->copy_dst;
+ 	ps2_pixmap *src = ps2->copy_src;
+-	struct drm_gs_submit submit;
++	struct drm_gs_accel accel;
+ 	int err;
+ 
+ 	if (!src || !dst)
+@@ -276,18 +276,18 @@ static void ps2_copy(PixmapPtr pDst, int srcX, int srcY, int dstX, int dstY,
+ 		return;
+ 	}
+ 
+-	memset(&submit, 0, sizeof(submit));
+-	submit.op = DRM_GS_OP_COPY;
+-	submit.bo_handle = dst->handle;
+-	submit.src_handle = src->handle;
+-	submit.x = dstX;
+-	submit.y = dstY;
+-	submit.src_x = srcX;
+-	submit.src_y = srcY;
+-	submit.width = width;
+-	submit.height = height;
+-
+-	err = ps2_drm_submit(ps2->fd, &submit);
++	memset(&accel, 0, sizeof(accel));
++	accel.op = DRM_GS_OP_COPY;
++	accel.bo_handle = dst->handle;
++	accel.src_handle = src->handle;
++	accel.x = dstX;
++	accel.y = dstY;
++	accel.src_x = srcX;
++	accel.src_y = srcY;
++	accel.width = width;
++	accel.height = height;
++
++	err = ps2_drm_accel(ps2->fd, &accel);
+ 	if (err) {
+ 		ps2_copy_software(ps2, dst, dstX, dstY, src, srcX, srcY,
+ 				  width, height);
+@@ -315,7 +315,7 @@ static Bool ps2_upload_to_screen(PixmapPtr pDst, int x, int y, int width,
+ {
+ 	ps2_driver *ps2 = PS2PTR(pDst->drawable.pScreen);
+ 	ps2_pixmap *pix = ps2_pixmap_of(pDst);
+-	struct drm_gs_submit submit;
++	struct drm_gs_accel accel;
+ 	int i;
+ 
+ 	if (!pix || !pix->bound || width <= 0 || height <= 0)
+@@ -331,17 +331,17 @@ static Bool ps2_upload_to_screen(PixmapPtr pDst, int x, int y, int width,
+ 		memcpy(pix->ptr + (y + i) * pix->pitch + x * 4,
+ 		       src + i * src_pitch, width * 4);
+ 
+-	memset(&submit, 0, sizeof(submit));
+-	submit.op = DRM_GS_OP_UPLOAD;
+-	submit.bo_handle = pix->handle;
+-	submit.x = x;
+-	submit.y = y;
+-	submit.src_x = x;
+-	submit.src_y = y;
+-	submit.width = width;
+-	submit.height = height;
+-
+-	if (ps2_drm_submit(ps2->fd, &submit)) {
++	memset(&accel, 0, sizeof(accel));
++	accel.op = DRM_GS_OP_UPLOAD;
++	accel.bo_handle = pix->handle;
++	accel.x = x;
++	accel.y = y;
++	accel.src_x = x;
++	accel.src_y = y;
++	accel.width = width;
++	accel.height = height;
++
++	if (ps2_drm_accel(ps2->fd, &accel)) {
+ 		pix->cpu_dirty = TRUE;
+ 		return FALSE;
+ 	}
+@@ -354,7 +354,7 @@ static Bool ps2_download_from_screen(PixmapPtr pSrc, int x, int y, int width,
+ {
+ 	ps2_driver *ps2 = PS2PTR(pSrc->drawable.pScreen);
+ 	ps2_pixmap *pix = ps2_pixmap_of(pSrc);
+-	struct drm_gs_submit submit;
++	struct drm_gs_accel accel;
+ 	int i;
+ 
+ 	if (!pix || !pix->bound || width <= 0 || height <= 0)
+@@ -366,17 +366,17 @@ static Bool ps2_download_from_screen(PixmapPtr pSrc, int x, int y, int width,
+ 	if (pix->cpu_dirty)
+ 		ps2_sync_to_gpu(ps2, pix);
+ 
+-	memset(&submit, 0, sizeof(submit));
+-	submit.op = DRM_GS_OP_DOWNLOAD;
+-	submit.bo_handle = pix->handle;
+-	submit.x = x;
+-	submit.y = y;
+-	submit.src_x = x;
+-	submit.src_y = y;
+-	submit.width = width;
+-	submit.height = height;
+-
+-	if (ps2_drm_submit(ps2->fd, &submit))
++	memset(&accel, 0, sizeof(accel));
++	accel.op = DRM_GS_OP_DOWNLOAD;
++	accel.bo_handle = pix->handle;
++	accel.x = x;
++	accel.y = y;
++	accel.src_x = x;
++	accel.src_y = y;
++	accel.width = width;
++	accel.height = height;
++
++	if (ps2_drm_accel(ps2->fd, &accel))
+ 		return FALSE;
+ 
+ 	for (i = 0; i < height; i++)

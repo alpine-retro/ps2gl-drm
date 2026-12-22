@@ -1,0 +1,3008 @@
+From 78973b0e59dc0035b71f902a0b6145d9567b4e04 Mon Sep 17 00:00:00 2001
+From: Yan Lu <robinluaa@outlook.com>
+Date: Sat, 28 Nov 2026 19:00:23 +0800
+Subject: [PATCH] drm/gs: merge 2D UAPI and pipeline GIF submission with fences
+
+Every submission so far copied a display list into a single package
+buffer, waited for the GIF channel to drain and, for a scanout buffer,
+uploaded the whole framebuffer again on each plane update. That
+serialises user space against the rasteriser and caps the achievable
+frame rate well below what the GS can draw.
+
+Rework the submission path so that it is pipelined and fenceable:
+
+  - One UAPI for both pipelines. DRM_GS_RESOURCE_CREATE is the single
+    binding point and absorbs the pitch, pixel storage mode and scanout
+    semantics of the two-dimensional interface, whose operation and
+    structure layout are kept verbatim in DRM_GS_ACCEL. DRM_GS_WAIT_SEQ
+    and DRM_GS_BO_MARK expose fences and buffer residency.
+
+  - One GEM buffer is one GS local memory block. The resource keeps
+    metadata only, so the two-dimensional engine and the three
+    dimensional submission share the same allocation and address
+    derivation instead of each maintaining its own copy.
+
+  - Asynchronous GIF submission. gif_submit_async() programs the
+    channel with the transfer tag interrupt enabled and returns; the
+    channel 2 interrupt, previously disabled, is now requested and
+    retires the transfers that have finished. Interrupts need not be
+    one per transfer, so the handler reads the channel state and
+    retires every started kick but the one still running, which keeps
+    the counter correct even when completions are coalesced.
+    A kick that produces no interrupt at all is recovered after a
+    second, when it cannot still be queued unstarted.
+
+  - Four command slots of 256 KiB, rotated. A slot is rewritten only
+    once the sequence of its previous kick has completed, so user space
+    can describe the next frame while the GS draws the current one.
+
+  - Scanout buffers that the GPU owns are no longer re-uploaded on
+    plane updates; DRM_GS_BO_MARK changes that ownership explicitly.
+
+  - DRM_GS_SUBMIT takes render target and depth buffer handles and
+    derives FRAME and ZBUF from their resource metadata, with the depth
+    test masked when no buffer is bound. DRIVER_RENDER advertises the
+    render node.
+
+  - The hardware-tested two-dimensional acceleration engine is ported
+    to the merged interface. Its solid fill binds FRAME and ZBUF with
+    the depth test masked, so a fill cannot corrupt depth state that a
+    three-dimensional submission left behind.
+
+  - Teardown drains the pipeline. A display list addresses a buffer by
+    its position in GS local memory, so a block cannot be released
+    while a kick that mentions it is still in flight.
+
+The module builds and links with the EE toolchain; the host binutils
+cannot link elf32lr5900 objects. No hardware testing yet.
+
+Signed-off-by: Yan Lu <robinluaa@outlook.com>
+---
+ arch/mips/include/asm/mach-ps2/gif.h |  37 +-
+ drivers/gpu/drm/gs/Makefile          |   7 +-
+ drivers/gpu/drm/gs/gs_accel.c        | 622 +++++++++++++++++++++++++++
+ drivers/gpu/drm/gs/gs_accel.h        |  12 +
+ drivers/gpu/drm/gs/gs_cmd.c          | 605 ++++++++++++++++++++++----
+ drivers/gpu/drm/gs/gs_cmd.h          |  12 +
+ drivers/gpu/drm/gs/gs_drm.c          |  48 ++-
+ drivers/gpu/drm/gs/gs_drm.h          |  53 ++-
+ drivers/gpu/drm/gs/gs_gem.c          |  19 +-
+ drivers/gpu/drm/gs/gs_gem.h          |  41 +-
+ drivers/gpu/drm/gs/gs_ioctl.c        | 223 ++++++++--
+ drivers/gpu/drm/gs/gs_ioctl.h        |   2 +-
+ drivers/gpu/drm/gs/gs_plane.c        |   9 +-
+ drivers/gpu/drm/gs/gs_transfer.c     | 147 ++++++-
+ drivers/gpu/drm/gs/gs_transfer.h     |   2 +
+ drivers/gpu/drm/gs/gs_vram.c         |  16 +
+ drivers/gpu/drm/gs/gs_vram.h         |   1 +
+ drivers/ps2/gif.c                    |  73 +++-
+ include/uapi/drm/gs_drm.h            | 175 +++++++-
+ 19 files changed, 1897 insertions(+), 207 deletions(-)
+ create mode 100644 drivers/gpu/drm/gs/gs_accel.c
+ create mode 100644 drivers/gpu/drm/gs/gs_accel.h
+
+diff --git a/arch/mips/include/asm/mach-ps2/gif.h b/arch/mips/include/asm/mach-ps2/gif.h
+index 37d1934c0..af10d1406 100644
+--- a/arch/mips/include/asm/mach-ps2/gif.h
++++ b/arch/mips/include/asm/mach-ps2/gif.h
+@@ -72,10 +72,41 @@ void gif_reset(void);
+  */
+ bool gif_wait(void);
+ 
+-int gif_submit(union gif_data *base_package, size_t package_count);
++bool gif_busy(void);
+ 
+-void gif_write(union gif_data *base_package, size_t package_count);
++/**
++ * gif_submit_async - start a GIF DMA transfer and return without waiting
++ * @base_package: physically contiguous packet buffer
++ * @package_count: number of 128-bit quadwords
++ *
++ * The caller owns the buffer until the transfer completes, which is reported
++ * by gif_irq_complete(). Transfers are serialised by an internal mutex, so
++ * callers need not order them against each other.
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
++int gif_submit_async(union gif_data *base_package, size_t package_count);
+ 
+-bool gif_busy(void);
++/**
++ * gif_dma_pending - are GIF DMA transfers still in flight?
++ *
++ * Return: %true if at least one asynchronous transfer has not completed
++ */
++bool gif_dma_pending(void);
++
++/**
++ * gif_wait_idle - wait for all asynchronous GIF transfers to complete
++ * @timeout_ms: timeout in milliseconds
++ *
++ * Return: 0 when idle, -ETIMEDOUT on timeout
++ */
++int gif_wait_idle(unsigned int timeout_ms);
++
++/**
++ * gif_irq_complete - account for a completed GIF DMA transfer
++ *
++ * To be called from the DMA channel interrupt handler.
++ */
++void gif_irq_complete(void);
+ 
+ #endif /* __ASM_MACH_PS2_GIF_H */
+diff --git a/drivers/gpu/drm/gs/Makefile b/drivers/gpu/drm/gs/Makefile
+index a0c5423a1..e119a4090 100644
+--- a/drivers/gpu/drm/gs/Makefile
++++ b/drivers/gpu/drm/gs/Makefile
+@@ -1,5 +1,10 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+-gs-y := gs_drm.o gs_gem.o gs_vram.o gs_transfer.o gs_ioctl.o gs_cmd.o gs_connector.o gs_mode.o gs_pipe.o gs_plane.o gs_crtc.o
++# The R5900 (Emotion Engine) short-loop erratum can make a tight polling loop
++# run only once or twice. Every GS/VIF1 completion wait in this driver is such
++# a loop, so assemble the whole module with the GNU as workaround.
++ccflags-y += -mfix-r5900
++
++gs-y := gs_drm.o gs_gem.o gs_vram.o gs_transfer.o gs_ioctl.o gs_accel.o gs_cmd.o gs_connector.o gs_mode.o gs_pipe.o gs_plane.o gs_crtc.o
+ 
+ obj-$(CONFIG_DRM_GS) := gs.o
+diff --git a/drivers/gpu/drm/gs/gs_accel.c b/drivers/gpu/drm/gs/gs_accel.c
+new file mode 100644
+index 000000000..80fd56e41
+--- /dev/null
++++ b/drivers/gpu/drm/gs/gs_accel.c
+@@ -0,0 +1,622 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * PlayStation 2 Graphics Synthesizer two-dimensional acceleration
++ *
++ * Copyright (C) 2026 Fredrik Noring
++ *
++ * The Graphics Synthesizer cannot be mapped by the CPU, so every pixel that
++ * user space draws is transported over the GIF (host to local) or the VIF1
++ * (local to host).  This file implements the small set of operations an EXA
++ * driver needs: solid fills, overlapping copies, uploads and downloads.
++ */
++
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++#include <drm/drm_device.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_shmem_helper.h>
++
++#include <asm/mach-ps2/gif.h>
++#include <asm/mach-ps2/gs-registers.h>
++
++#include <uapi/asm/gif.h>
++#include <uapi/asm/gs.h>
++#include <uapi/drm/gs_drm.h>
++
++#include "gs_accel.h"
++#include "gs_cmd.h"
++#include "gs_drm.h"
++#include "gs_gem.h"
++#include "gs_vram.h"
++
++#define GS_ALPHA_ONE		0x80
++#define GS_MAX_COORD		2047
++
++#define VIF1_STAT		0x10003c00
++#define VIF1_STAT_FDR		(1u << 23)
++#define VIF1_STAT_BUSY		0x1f000000
++
++#define DMAC_VIF1_CHCR		0x10009000
++#define DMAC_VIF1_MADR		0x10009010
++#define DMAC_VIF1_QWC		0x10009020
++
++#define DMAC_CHCR_STR		(1u << 8)
++
++/**
++ * struct gs_pkg - GIF packet builder
++ * @base: first quadword of the packet buffer
++ * @p: next free quadword
++ *
++ * The packet buffer is shared with the scanout upload path, so it is
++ * protected by gs->submit_lock and the previous DMA transfer is drained
++ * before the buffer is rewritten. All these operations are synchronous.
++ */
++struct gs_pkg {
++	union package *base;
++	union package *p;
++};
++
++static u32 gs_cpp(enum gs_psm psm)
++{
++	return psm == gs_psm_ct16 ? 2 : 4;
++}
++
++/* TRXREG width must be a multiple of 2 for CT32 and 4 for CT16. */
++static u32 gs_trx_align(enum gs_psm psm)
++{
++	return psm == gs_psm_ct16 ? 4 : 2;
++}
++
++/* A row of host transfer data must fill whole 16-byte quadwords. */
++static u32 gs_row_align(enum gs_psm psm)
++{
++	return psm == gs_psm_ct16 ? 8 : 4;
++}
++
++static u32 gs_fbw_px(const struct gs_gem_object *obj)
++{
++	return obj->res.tbw * 64;
++}
++
++static bool gs_bound(const struct gs_gem_object *obj)
++{
++	return obj && obj->vram && obj->res.valid;
++}
++
++static bool gs_rect_ok(const struct gs_gem_object *obj,
++		       s32 x, s32 y, u32 width, u32 height)
++{
++	if (!gs_bound(obj) || !width || !height || x < 0 || y < 0)
++		return false;
++	if ((u32)x + width > obj->res.width ||
++	    (u32)y + height > obj->res.height)
++		return false;
++	if ((u32)x + width > GS_MAX_COORD ||
++	    (u32)y + height > GS_MAX_COORD)
++		return false;
++	return true;
++}
++
++static int gs_pkg_begin(struct gs_device *gs, struct gs_pkg *pkg)
++{
++	mutex_lock(&gs->submit_lock);
++
++	/* Never rewrite the buffer while the GIF is still reading it. */
++	if (!gif_wait()) {
++		mutex_unlock(&gs->submit_lock);
++		return -ETIMEDOUT;
++	}
++
++	pkg->base = gs->package.buffer;
++	pkg->p = pkg->base;
++	return 0;
++}
++
++static int gs_pkg_commit(struct gs_device *gs, struct gs_pkg *pkg)
++{
++	int err;
++
++	err = gs_kick_buffer(gs, pkg->base, pkg->p - pkg->base, true, NULL);
++	mutex_unlock(&gs->submit_lock);
++
++	return err;
++}
++
++static void gs_emit_ad(struct gs_pkg *pkg, u8 addr, union gif_reg data)
++{
++	pkg->p->gif.packed.ad.data = data;
++	pkg->p->gif.packed.ad.addr = addr;
++	pkg->p++;
++}
++
++static void gs_emit_tag(struct gs_pkg *pkg, u32 nloop, u32 flg, u32 nreg,
++			u32 eop)
++{
++	pkg->p->gif.tag = (struct gif_tag) {
++		.nloop = nloop,
++		.eop = eop,
++		.flg = flg,
++		.nreg = nreg,
++		.reg0 = flg == gif_packed_mode ? gif_reg_ad : 0,
++	};
++	pkg->p++;
++}
++
++static union gif_reg gs_frame(const struct gs_gem_object *obj)
++{
++	return (union gif_reg) {
++		.frame_1 = {
++			.fbp = gs_vram_block_page(obj->vram),
++			.fbw = obj->res.tbw,
++			.psm = obj->res.psm,
++		},
++	};
++}
++
++static union gif_reg gs_test_pass(void)
++{
++	return (union gif_reg) {
++		.test_1 = {
++			.zte = 1,
++			.ztst = 1,	/* ZTST_PASS */
++			.ate = 0,
++			.date = 0,
++			.datm = 0,
++		},
++	};
++}
++
++static int gs_solid(struct gs_device *gs, struct gs_gem_object *obj,
++		    s32 x, s32 y, u32 width, u32 height, u32 color)
++{
++	struct gs_pkg pkg;
++	int err;
++
++	if (!gs_rect_ok(obj, x, y, width, height))
++		return -EINVAL;
++
++	/*
++	 * A triangle strip covers the rectangle with four vertices. FRAME and
++	 * ZBUF are rebound as well: a preceding three-dimensional submission
++	 * may have left its own depth buffer bound, which a fill must not
++	 * update.
++	 */
++	err = gs_pkg_begin(gs, &pkg);
++	if (err)
++		return err;
++
++	gs_emit_tag(&pkg, 14, gif_packed_mode, 1, 1);
++
++	gs_emit_ad(&pkg, gs_addr_prmodecont,
++		   (union gif_reg) { .prmodecont = { .ac = 1 } });
++	gs_emit_ad(&pkg, gs_addr_prim,
++		   (union gif_reg) { .prim = { .prim = gs_trianglestrip } });
++	gs_emit_ad(&pkg, gs_addr_test_1, gs_test_pass());
++	gs_emit_ad(&pkg, gs_addr_frame_1, gs_frame(obj));
++	gs_emit_ad(&pkg, gs_addr_frame_2, (union gif_reg) {
++		.frame_2 = gs_frame(obj).frame_1 });
++	gs_emit_ad(&pkg, gs_addr_zbuf_1,
++		   (union gif_reg) { .zbuf = { .zmsk = 1 } });
++	gs_emit_ad(&pkg, gs_addr_zbuf_2,
++		   (union gif_reg) { .zbuf = { .zmsk = 1 } });
++	gs_emit_ad(&pkg, gs_addr_xyoffset_1,
++		   (union gif_reg) { .xyoffset_1 = { .ofx = 0, .ofy = 0 } });
++	gs_emit_ad(&pkg, gs_addr_scissor_1,
++		   (union gif_reg) {
++			.scissor_1 = {
++				.scax0 = x,
++				.scay0 = y,
++				.scax1 = min_t(u32, x + width, GS_MAX_COORD),
++				.scay1 = min_t(u32, y + height, GS_MAX_COORD),
++			},
++		   });
++	gs_emit_ad(&pkg, gs_addr_rgbaq,
++		   (union gif_reg) {
++			.rgbaq = {
++				.r = color & 0xff,
++				.g = (color >> 8) & 0xff,
++				.b = (color >> 16) & 0xff,
++				.a = (color & 0xff000000) ?
++					(color >> 24) & 0xff : GS_ALPHA_ONE,
++			},
++		   });
++
++	gs_emit_ad(&pkg, gs_addr_xyz2,
++		   (union gif_reg) { .xyz2 = {
++			.x = x * 16, .y = y * 16, .z = 0 } });
++	gs_emit_ad(&pkg, gs_addr_xyz2,
++		   (union gif_reg) { .xyz2 = {
++			.x = (x + width) * 16, .y = y * 16, .z = 0 } });
++	gs_emit_ad(&pkg, gs_addr_xyz2,
++		   (union gif_reg) { .xyz2 = {
++			.x = x * 16, .y = (y + height) * 16, .z = 0 } });
++	gs_emit_ad(&pkg, gs_addr_xyz2,
++		   (union gif_reg) { .xyz2 = {
++			.x = (x + width) * 16, .y = (y + height) * 16, .z = 0 } });
++
++	return gs_pkg_commit(gs, &pkg);
++}
++
++/**
++ * gs_bitblt - copy an aligned rectangle between two GS local-memory buffers
++ * @width: width in pixels, already aligned to the TRXREG requirement
++ */
++static int gs_bitblt(struct gs_device *gs,
++		     struct gs_gem_object *dst, struct gs_gem_object *src,
++		     s32 dx, s32 dy, s32 sx, s32 sy,
++		     u32 width, u32 height, u32 dir)
++{
++	struct gs_pkg pkg;
++	int err;
++
++	err = gs_pkg_begin(gs, &pkg);
++	if (err)
++		return err;
++
++	gs_emit_tag(&pkg, 4, gif_packed_mode, 1, 1);
++
++	gs_emit_ad(&pkg, gs_addr_bitbltbuf,
++		   (union gif_reg) {
++			.bitbltbuf = {
++				.dbp = gs_vram_block_block(dst->vram),
++				.dbw = dst->res.tbw,
++				.dpsm = dst->res.psm,
++				.sbp = gs_vram_block_block(src->vram),
++				.sbw = src->res.tbw,
++				.spsm = src->res.psm,
++			},
++		   });
++	gs_emit_ad(&pkg, gs_addr_trxpos,
++		   (union gif_reg) {
++			.trxpos = {
++				.dir = dir,
++				.dsax = dx,
++				.dsay = dy,
++				.ssax = sx,
++				.ssay = sy,
++			},
++		   });
++	gs_emit_ad(&pkg, gs_addr_trxreg,
++		   (union gif_reg) { .trxreg = {
++			.rrw = width, .rrh = height } });
++	gs_emit_ad(&pkg, gs_addr_trxdir,
++		   (union gif_reg) { .trxdir = {
++			.xdir = gs_trxdir_local_to_local } });
++
++	return gs_pkg_commit(gs, &pkg);
++}
++
++/*
++ * For an overlapping copy the transfer must start at the corner opposite the
++ * destination offset, so that source pixels are read before the destination
++ * overwrites them.  The result is the TRXPOS DIR field value.
++ */
++static u32 gs_copy_dir(s32 dx, s32 dy)
++{
++	return (dy > 0 ? DRM_GS_COPY_LL_UR : DRM_GS_COPY_UL_LR) +
++	       (dx > 0 ? DRM_GS_COPY_UR_LL : 0);
++}
++
++static int gs_copy(struct gs_device *gs,
++		   struct gs_gem_object *dst, struct gs_gem_object *src,
++		   s32 x, s32 y, s32 sx, s32 sy, u32 width, u32 height)
++{
++	const u32 align = gs_trx_align(dst->res.psm);
++	const u32 dfbw = gs_fbw_px(dst);
++	const u32 sfbw = gs_fbw_px(src);
++	const u32 dir = gs_copy_dir(x - sx, y - sy);
++
++	if (!gs_bound(dst) || !gs_bound(src) || !width || !height)
++		return -EINVAL;
++
++	if (dst->res.psm != src->res.psm)
++		return -EINVAL;
++
++	/*
++	 * TRXREG cannot express a width that is not a multiple of the pixel
++	 * group, and repeating the last columns in a second transfer would
++	 * read source pixels that the first overlapping transfer already
++	 * overwrote.  Odd widths therefore fall back to software.
++	 */
++	if (width & (align - 1))
++		return -EINVAL;
++
++	if (x < 0 || y < 0 || sx < 0 || sy < 0)
++		return -EINVAL;
++	if ((u32)x + width > min(dfbw, dst->res.width) ||
++	    (u32)sx + width > min(sfbw, src->res.width))
++		return -EINVAL;
++	if ((u32)y + height > dst->res.height ||
++	    (u32)sy + height > src->res.height)
++		return -EINVAL;
++	if ((u32)x + width > GS_MAX_COORD ||
++	    (u32)y + height > GS_MAX_COORD)
++		return -EINVAL;
++
++	return gs_bitblt(gs, dst, src, x, y, sx, sy, width, height, dir);
++}
++
++static int gs_upload(struct gs_device *gs, struct gs_gem_object *obj,
++		     s32 x, s32 y, s32 sx, s32 sy,
++		     u32 width, u32 height)
++{
++	struct drm_gem_shmem_object *shmem = &obj->base;
++	struct iosys_map map;
++	const u32 psm = obj->res.psm;
++	const u32 cpp = gs_cpp(psm);
++	const u32 fbw = gs_fbw_px(obj);
++	const u32 padw = ALIGN(width, gs_row_align(psm));
++	const u32 rowbytes = padw * cpp;
++	const u32 qwords = rowbytes / 16;
++	u32 rows_per, rows, r;
++	int err;
++
++	if (!gs_rect_ok(obj, x, y, width, height))
++		return -EINVAL;
++	if (sx < 0 || sy < 0)
++		return -EINVAL;
++	if ((u32)x + padw > fbw)
++		return -EINVAL;
++	if ((u32)sx + padw > obj->pitch / cpp ||
++	    (u32)sy + height > obj->res.height)
++		return -EINVAL;
++
++	if (qwords + 6 > gs->package.capacity)
++		return -EINVAL;
++
++	rows_per = (gs->package.capacity - 2) / (qwords + 6);
++	if (!rows_per)
++		rows_per = 1;
++
++	err = shmem->base.funcs->vmap(&shmem->base, &map);
++	if (err)
++		return err;
++
++	for (r = 0; r < height; r += rows) {
++		union package *end_tag;
++		struct gs_pkg pkg;
++		u32 i;
++
++		rows = min_t(u32, height - r, rows_per);
++
++		err = gs_pkg_begin(gs, &pkg);
++		if (err)
++			break;
++
++		{
++			for (i = 0; i < rows; i++) {
++				const u8 *src_row = (const u8 *)map.vaddr +
++					(sy + r + i) * obj->pitch + sx * cpp;
++
++				gs_emit_tag(&pkg, 4, gif_packed_mode, 1, 0);
++				gs_emit_ad(&pkg, gs_addr_bitbltbuf,
++					   (union gif_reg) {
++					.bitbltbuf = {
++						.dbp = gs_vram_block_block(
++							obj->vram),
++						.dbw = obj->res.tbw,
++						.dpsm = psm,
++						.sbp = 0,
++						.sbw = obj->res.tbw,
++						.spsm = psm,
++					},
++					});
++				gs_emit_ad(&pkg, gs_addr_trxpos,
++					   (union gif_reg) {
++					.trxpos = {
++						.dsax = x,
++						.dsay = y + r + i,
++					},
++					});
++				gs_emit_ad(&pkg, gs_addr_trxreg,
++					   (union gif_reg) { .trxreg = {
++						.rrw = padw, .rrh = 1 } });
++				gs_emit_ad(&pkg, gs_addr_trxdir,
++					   (union gif_reg) { .trxdir = {
++						.xdir =
++						gs_trxdir_host_to_local } });
++
++				end_tag = pkg.p;
++				gs_emit_tag(&pkg, qwords, gif_image_mode, 0, 0);
++				memcpy(pkg.p, src_row, rowbytes);
++				pkg.p += qwords;
++			}
++			end_tag->gif.tag.eop = 1;
++
++			err = gs_pkg_commit(gs, &pkg);
++		}
++		if (err)
++			break;
++	}
++
++	shmem->base.funcs->vunmap(&shmem->base, &map);
++	return err;
++}
++
++static bool gs_poll_finish(void)
++{
++	unsigned long timeout = jiffies + msecs_to_jiffies(500);
++
++	while (time_before(jiffies, timeout)) {
++		if (gs_read_csr().finish) {
++			GS_WRITE_CSR(.finish = 1);
++			return true;
++		}
++		cpu_relax();
++	}
++
++	return false;
++}
++
++static int gs_vif1_receive(void *buffer, size_t bytes)
++{
++	unsigned long timeout;
++	u32 stat;
++
++	if (bytes & 0xf)
++		return -EINVAL;
++
++	timeout = jiffies + msecs_to_jiffies(1000);
++	while ((__raw_readl((void __iomem *)VIF1_STAT) & VIF1_STAT_BUSY) &&
++	       time_before(jiffies, timeout))
++		cpu_relax();
++	if (__raw_readl((void __iomem *)VIF1_STAT) & VIF1_STAT_BUSY)
++		return -ETIMEDOUT;
++
++	if (__raw_readl((void __iomem *)DMAC_VIF1_CHCR) & DMAC_CHCR_STR)
++		return -EBUSY;
++
++	__raw_writel(VIF1_STAT_FDR, (void __iomem *)VIF1_STAT);
++	GS_WRITE_BUSDIR(.dir = 1);
++
++	dma_cache_wback_inv((unsigned long)buffer, bytes);
++
++	__raw_writel(virt_to_phys(buffer), (void __iomem *)DMAC_VIF1_MADR);
++	__raw_writel(bytes / 16, (void __iomem *)DMAC_VIF1_QWC);
++	__raw_writel(DMAC_CHCR_STR, (void __iomem *)DMAC_VIF1_CHCR);
++
++	timeout = jiffies + msecs_to_jiffies(1000);
++	while ((__raw_readl((void __iomem *)DMAC_VIF1_CHCR) & DMAC_CHCR_STR) &&
++	       time_before(jiffies, timeout))
++		cpu_relax();
++
++	stat = __raw_readl((void __iomem *)DMAC_VIF1_CHCR);
++	__raw_writel(0, (void __iomem *)DMAC_VIF1_CHCR);
++	__raw_writel(0, (void __iomem *)VIF1_STAT);
++	GS_WRITE_BUSDIR(.dir = 0);
++
++	if (stat & DMAC_CHCR_STR)
++		return -ETIMEDOUT;
++
++	dma_cache_inv((unsigned long)buffer, bytes);
++	return 0;
++}
++
++static int gs_download(struct gs_device *gs, struct gs_gem_object *obj,
++		       s32 x, s32 y, s32 dx, s32 dy,
++		       u32 width, u32 height)
++{
++	struct drm_gem_shmem_object *shmem = &obj->base;
++	struct iosys_map map;
++	const u32 psm = obj->res.psm;
++	const u32 cpp = gs_cpp(psm);
++	const u32 rowbytes = gs_fbw_px(obj) * cpp;
++	u32 rows_per, rows, r;
++	int err;
++
++	if (!gs_rect_ok(obj, x, y, width, height))
++		return -EINVAL;
++	if (dx < 0 || dy < 0 ||
++	    (u32)dx + width > obj->res.width ||
++	    (u32)dy + height > obj->res.height)
++		return -EINVAL;
++
++	rows_per = (gs->package.capacity * 16) / rowbytes;
++	if (!rows_per)
++		return -EINVAL;
++
++	err = shmem->base.funcs->vmap(&shmem->base, &map);
++	if (err)
++		return err;
++
++	for (r = 0; r < height; r += rows) {
++		struct gs_pkg pkg;
++		u32 i;
++
++		rows = min_t(u32, height - r, rows_per);
++
++		err = gs_pkg_begin(gs, &pkg);
++		if (err)
++			break;
++
++		gs_emit_tag(&pkg, 4, gif_packed_mode, 1, 1);
++		gs_emit_ad(&pkg, gs_addr_bitbltbuf,
++			   (union gif_reg) {
++				.bitbltbuf = {
++					.sbp = gs_vram_block_block(obj->vram),
++					.sbw = obj->res.tbw,
++					.spsm = psm,
++					.dbp = 0,
++					.dbw = obj->res.tbw,
++					.dpsm = psm,
++				},
++			   });
++		gs_emit_ad(&pkg, gs_addr_trxpos,
++			   (union gif_reg) {
++				.trxpos = {
++					.ssax = 0,
++					.ssay = y + r,
++				},
++			   });
++		gs_emit_ad(&pkg, gs_addr_trxreg,
++			   (union gif_reg) { .trxreg = {
++				.rrw = gs_fbw_px(obj), .rrh = rows } });
++		gs_emit_ad(&pkg, gs_addr_trxdir,
++			   (union gif_reg) { .trxdir = {
++				.xdir = gs_trxdir_local_to_host } });
++
++		/* Arm FINISH before the transfer starts. */
++		GS_WRITE_CSR(.finish = 1);
++
++		err = gs_pkg_commit(gs, &pkg);
++		if (err)
++			break;
++
++		if (!gs_poll_finish()) {
++			err = -ETIMEDOUT;
++			break;
++		}
++
++		err = gs_vif1_receive(gs->package.buffer, rows * rowbytes);
++		if (err)
++			break;
++
++		for (i = 0; i < rows; i++) {
++			const u8 *src = (const u8 *)gs->package.buffer +
++				i * rowbytes + x * cpp;
++
++			memcpy((u8 *)map.vaddr + (dy + r + i) * obj->pitch +
++			       dx * cpp, src, width * cpp);
++		}
++	}
++
++	shmem->base.funcs->vunmap(&shmem->base, &map);
++	return err;
++}
++
++int gs_accel_submit(struct gs_device *gs, struct gs_gem_object *obj,
++		    struct gs_gem_object *src, const struct drm_gs_accel *args)
++{
++	if (!gs || !obj)
++		return -EINVAL;
++
++	switch (args->op) {
++	case DRM_GS_OP_SOLID:
++		return gs_solid(gs, obj, args->x, args->y,
++				args->width, args->height, args->color);
++	case DRM_GS_OP_COPY:
++		if (!src)
++			return -EINVAL;
++		return gs_copy(gs, obj, src, args->x, args->y,
++			       args->src_x, args->src_y,
++			       args->width, args->height);
++	case DRM_GS_OP_UPLOAD:
++		return gs_upload(gs, obj, args->x, args->y,
++				 args->src_x, args->src_y,
++				 args->width, args->height);
++	case DRM_GS_OP_DOWNLOAD:
++		return gs_download(gs, obj, args->x, args->y,
++				   args->src_x, args->src_y,
++				   args->width, args->height);
++	default:
++		return -EINVAL;
++	}
++}
+diff --git a/drivers/gpu/drm/gs/gs_accel.h b/drivers/gpu/drm/gs/gs_accel.h
+new file mode 100644
+index 000000000..597eefe6d
+--- /dev/null
++++ b/drivers/gpu/drm/gs/gs_accel.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: GPL-2.0
++#ifndef GS_ACCEL_H
++#define GS_ACCEL_H
++
++struct drm_gs_accel;
++struct gs_device;
++struct gs_gem_object;
++
++int gs_accel_submit(struct gs_device *gs, struct gs_gem_object *obj,
++		    struct gs_gem_object *src, const struct drm_gs_accel *args);
++
++#endif /* GS_ACCEL_H */
+diff --git a/drivers/gpu/drm/gs/gs_cmd.c b/drivers/gpu/drm/gs/gs_cmd.c
+index b894891b2..0eb4352d5 100644
+--- a/drivers/gpu/drm/gs/gs_cmd.c
++++ b/drivers/gpu/drm/gs/gs_cmd.c
+@@ -7,14 +7,21 @@
+  * User space may submit GIF display lists, but only display-list-safe GS
+  * registers are accepted. FRAME/ZBUF and the PCRTC registers are driver
+  * owned; resource addresses are patched in from kernel-private VRAM blocks.
++ *
++ * Submissions are pipelined: the display list is copied into one of a few
++ * DMA command slots, handed to the GIF channel and reported by sequence
++ * number, so that a client can build the next frame while the Graphics
++ * Synthesizer still consumes the previous one.
+  */
+ 
+ #include <linux/errno.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <linux/vmalloc.h>
++#include <linux/wait.h>
+ 
+ #include <drm/drm_device.h>
+ #include <drm/drm_file.h>
+@@ -37,12 +44,18 @@
+ #include "gs_vram.h"
+ 
+ #define GS_ENV_QWORDS 5		/* one tag + FRAME_1, FRAME_2, ZBUF_1, ZBUF_2 */
++#define GS_SUBMIT_SLOT_ORDER 6	/* 256 KiB per command slot */
++#define GS_WAIT_POLL_MS 50	/* interrupt loss recovery poll interval */
++#define GS_WAIT_TIMEOUT_MS 2000	/* default fence timeout */
+ 
+ struct gs_submit_ctx {
+ 	struct gs_device *gs;
+ 	struct gs_gem_object *res[GS_SUBMIT_MAX_RESOURCES];
+ 	u32 res_count;
+ 
++	struct gs_gem_object *target;
++	struct gs_gem_object *zbuf;
++
+ 	bool bitblt_valid;
+ 	enum gs_psm dpsm;
+ 	u32 dbw;
+@@ -55,8 +68,8 @@ struct gs_submit_ctx {
+ 	u32 trx_ssay;
+ 	size_t trx_expected;
+ 	size_t trx_sent;
+-	struct gs_resource *src_res;
+-	struct gs_resource *dst_res;
++	struct gs_gem_object *src_res;
++	struct gs_gem_object *dst_res;
+ 	bool dst_clut;
+ };
+ 
+@@ -99,44 +112,42 @@ static bool gs_addr_allowed(u8 addr)
+ 	return false;
+ }
+ 
+-static struct gs_resource *gs_slot(struct gs_submit_ctx *ctx, u32 slot)
++static struct gs_gem_object *gs_slot(struct gs_submit_ctx *ctx, u32 slot)
+ {
+ 	if (slot >= ctx->res_count)
+ 		return NULL;
+-	return &ctx->res[slot]->res;
++	return ctx->res[slot];
+ }
+ 
+ static int gs_patch_tex0(struct gs_submit_ctx *ctx, struct gs_tex0 *tex0)
+ {
++	struct gs_gem_object *obj;
+ 	u32 slot;
+ 
+ 	if (!(tex0->tbp0 & GS_RES_MARK))
+ 		return -EPERM;
+ 
+ 	slot = tex0->tbp0 & GS_RES_SLOT_MASK;
+-	if (slot >= ctx->res_count)
++	obj = gs_slot(ctx, slot);
++	if (!obj || !obj->vram)
+ 		return -EINVAL;
+ 
+-	{
+-		struct gs_resource *res = &ctx->res[slot]->res;
+-
+-		if (!res->valid || !res->data)
+-			return -EINVAL;
++	if (!obj->res.valid)
++		return -EINVAL;
+ 
+-		if (tex0->psm != res->psm || tex0->tbw != res->tbw)
+-			return -EINVAL;
++	if (tex0->psm != obj->res.psm || tex0->tbw != obj->res.tbw)
++		return -EINVAL;
+ 
+-		tex0->tbp0 = gs_vram_block_block(res->data);
++	tex0->tbp0 = gs_vram_block_block(obj->vram);
+ 
+-		if (tex0->cbp & GS_RES_MARK_CLUT) {
+-			if (!res->clut)
+-				return -EINVAL;
+-			if (tex0->cpsm != res->clut_psm)
+-				return -EINVAL;
+-			tex0->cbp = gs_vram_block_block(res->clut);
+-		} else if (tex0->cbp) {
+-			return -EPERM;
+-		}
++	if (tex0->cbp & GS_RES_MARK_CLUT) {
++		if (!obj->res.clut)
++			return -EINVAL;
++		if (tex0->cpsm != obj->res.clut_psm)
++			return -EINVAL;
++		tex0->cbp = gs_vram_block_block(obj->res.clut);
++	} else if (tex0->cbp) {
++		return -EPERM;
+ 	}
+ 
+ 	return 0;
+@@ -151,14 +162,14 @@ static int gs_patch_bitbltbuf(struct gs_submit_ctx *ctx,
+ 
+ 	if (b->sbp & GS_RES_MARK) {
+ 		u32 slot = b->sbp & GS_RES_SLOT_MASK;
+-		struct gs_resource *res = gs_slot(ctx, slot);
++		struct gs_gem_object *obj = gs_slot(ctx, slot);
+ 
+-		if (!res || !res->data)
++		if (!obj || !obj->vram)
+ 			return -EINVAL;
+-		if (b->spsm != res->psm || b->sbw != res->tbw)
++		if (b->spsm != obj->res.psm || b->sbw != obj->res.tbw)
+ 			return -EINVAL;
+-		b->sbp = gs_vram_block_block(res->data);
+-		ctx->src_res = res;
++		b->sbp = gs_vram_block_block(obj->vram);
++		ctx->src_res = obj;
+ 	} else if (b->sbp) {
+ 		return -EPERM;
+ 	}
+@@ -171,24 +182,26 @@ static int gs_patch_bitbltbuf(struct gs_submit_ctx *ctx,
+ 
+ 	if (b->dbp & GS_RES_MARK) {
+ 		u32 slot = b->dbp & GS_RES_SLOT_MASK;
+-		struct gs_resource *res = gs_slot(ctx, slot);
++		struct gs_gem_object *obj = gs_slot(ctx, slot);
+ 
+-		if (!res || !res->data)
++		if (!obj || !obj->vram)
++			return -EINVAL;
++		if (!obj->res.valid)
+ 			return -EINVAL;
+-		if (b->dpsm != res->psm || b->dbw != res->tbw)
++		if (b->dpsm != obj->res.psm || b->dbw != obj->res.tbw)
+ 			return -EINVAL;
+-		b->dbp = gs_vram_block_block(res->data);
+-		ctx->dst_res = res;
++		b->dbp = gs_vram_block_block(obj->vram);
++		ctx->dst_res = obj;
+ 	} else if (b->dbp & GS_RES_MARK_CLUT) {
+ 		u32 slot = b->dbp & GS_RES_SLOT_MASK;
+-		struct gs_resource *res = gs_slot(ctx, slot);
++		struct gs_gem_object *obj = gs_slot(ctx, slot);
+ 
+-		if (!res || !res->clut)
++		if (!obj || !obj->res.clut)
+ 			return -EINVAL;
+-		if (b->dpsm != res->clut_psm)
++		if (b->dpsm != obj->res.clut_psm)
+ 			return -EINVAL;
+-		b->dbp = gs_vram_block_block(res->clut);
+-		ctx->dst_res = res;
++		b->dbp = gs_vram_block_block(obj->res.clut);
++		ctx->dst_res = obj;
+ 		ctx->dst_clut = true;
+ 	} else if (b->dbp) {
+ 		return -EPERM;
+@@ -205,12 +218,12 @@ static int gs_check_trx_bounds(struct gs_submit_ctx *ctx, bool source)
+ 	if (ctx->dst_res) {
+ 		if (ctx->dst_clut) {
+ 			if ((size_t)ctx->trx_rrw * ctx->trx_rrh * bpp >
+-			    (size_t)ctx->dst_res->clut_entries * 4)
++			    (size_t)ctx->dst_res->res.clut_entries * 4)
+ 				return -EINVAL;
+ 		} else if (ctx->trx_dsax + ctx->trx_rrw >
+-			   ctx->dst_res->width ||
++			   ctx->dst_res->res.width ||
+ 			   ctx->trx_dsay + ctx->trx_rrh >
+-			   ctx->dst_res->height) {
++			   ctx->dst_res->res.height) {
+ 			return -EINVAL;
+ 		}
+ 	}
+@@ -218,8 +231,8 @@ static int gs_check_trx_bounds(struct gs_submit_ctx *ctx, bool source)
+ 	if (!source || !ctx->src_res)
+ 		return 0;
+ 
+-	if (ctx->trx_ssax + ctx->trx_rrw > ctx->src_res->width ||
+-	    ctx->trx_ssay + ctx->trx_rrh > ctx->src_res->height)
++	if (ctx->trx_ssax + ctx->trx_rrw > ctx->src_res->res.width ||
++	    ctx->trx_ssay + ctx->trx_rrh > ctx->src_res->res.height)
+ 		return -EINVAL;
+ 
+ 	return 0;
+@@ -478,24 +491,108 @@ static u8 gs_zbuf_psm(enum gs_psm psm)
+ 	}
+ }
+ 
+-static void gs_emit_env(struct gs_submit_ctx *ctx, union gif_data *env)
++/**
++ * gs_target_info - FRAME geometry of the submission's render target
++ * @ctx: submission context
++ * @fbp: out, FRAME FBP page address
++ * @fbw: out, FRAME FBW buffer width in 64-pixel units
++ * @psm: out, FRAME PSM pixel storage mode
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
++static int gs_target_info(struct gs_submit_ctx *ctx, u32 *fbp, u32 *fbw,
++			  enum gs_psm *psm)
+ {
+-	struct gs_device *gs = ctx->gs;
+-	struct gs_gem_object *fb_obj = NULL;
+-	enum gs_psm psm = gs_psm_ct32;
+-	u32 fbp = 0, fbw = 0;
+-
+-	if (gs->scanout && gs->scanout->obj[0]) {
+-		fb_obj = to_gs_gem_obj(gs->scanout->obj[0]);
+-		if (fb_obj->vram) {
+-			fbp = gs_vram_block_page(fb_obj->vram);
+-			fbw = DIV_ROUND_UP(gs->scanout->width,
+-					   GS_FB_PAGE_WIDTH);
+-			gs_fourcc_to_psm(gs->scanout->format->format, &psm);
+-		}
++	struct gs_gem_object *obj = ctx->target;
++
++	*fbp = 0;
++	*fbw = 0;
++	*psm = gs_psm_ct32;
++
++	if (obj) {
++		if (!obj->vram || !obj->res.valid ||
++		    !gs_psm_is_color(obj->res.psm))
++			return -EINVAL;
++
++		*fbp = gs_vram_block_page(obj->vram);
++		*fbw = obj->res.tbw;
++		*psm = obj->res.psm;
++		return 0;
++	}
++
++	if (ctx->gs->scanout &&
++	    !gs_fb_vram_info(ctx->gs->scanout, fbp, fbw, psm))
++		return 0;
++
++	/* Without a render target the display list draws to page zero. */
++	return 0;
++}
++
++/**
++ * gs_zbuf_info - ZBUF geometry of the submission's depth buffer
++ * @ctx: submission context
++ * @zbp: out, ZBUF ZBP page address
++ * @zpsm: out, ZBUF PSM encoding
++ * @zmsk: out, ZBUF ZMSK write mask
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
++static int gs_zbuf_info(struct gs_submit_ctx *ctx, u32 *zbp, u32 *zpsm,
++			u32 *zmsk)
++{
++	struct gs_gem_object *obj = ctx->zbuf;
++	enum gs_psm psm;
++
++	*zbp = 0;
++	*zpsm = 0;		/* gs_psm_z32 */
++	*zmsk = 1;		/* no depth buffer */
++
++	if (!obj)
++		return 0;
++
++	if (!obj->vram || !obj->res.valid)
++		return -EINVAL;
++
++	psm = obj->res.psm;
++	switch (psm) {
++	case gs_psm_z32:
++	case gs_psm_z24:
++	case gs_psm_z16:
++	case gs_psm_z16s:
++		break;
++	default:
++		return -EINVAL;
+ 	}
+ 
++	*zbp = gs_vram_block_page(obj->vram);
++	*zpsm = gs_zbuf_psm(psm);
++	*zmsk = 0;
++
++	return 0;
++}
++
++static void gs_emit_env(struct gs_submit_ctx *ctx, union gif_data *env)
++{
++	u32 fbp, fbw, zbp, zpsm, zmsk;
++	enum gs_psm psm;
++	int err;
++
+ 	memset(env, 0, sizeof(union gif_data) * GS_ENV_QWORDS);
++
++	err = gs_target_info(ctx, &fbp, &fbw, &psm);
++	if (err) {
++		fbp = 0;
++		fbw = 0;
++		psm = gs_psm_ct32;
++	}
++
++	err = gs_zbuf_info(ctx, &zbp, &zpsm, &zmsk);
++	if (err) {
++		zbp = 0;
++		zpsm = 0;
++		zmsk = 1;
++	}
++
+ 	env[0].tag = (struct gif_tag) {
+ 		.nloop = GS_ENV_QWORDS - 1,
+ 		.flg = gif_packed_mode,
+@@ -512,13 +609,11 @@ static void gs_emit_env(struct gs_submit_ctx *ctx, union gif_data *env)
+ 	};
+ 	env[3].packed.ad = (struct gif_packed_ad) {
+ 		.addr = gs_addr_zbuf_1,
+-		.data.zbuf = { .zmsk = 1, .zbp = 0,
+-				       .psm = gs_zbuf_psm(gs_psm_z32) },
++		.data.zbuf = { .zmsk = zmsk, .zbp = zbp, .psm = zpsm },
+ 	};
+ 	env[4].packed.ad = (struct gif_packed_ad) {
+ 		.addr = gs_addr_zbuf_2,
+-		.data.zbuf = { .zmsk = 1, .zbp = 0,
+-				       .psm = gs_zbuf_psm(gs_psm_z32) },
++		.data.zbuf = { .zmsk = zmsk, .zbp = zbp, .psm = zpsm },
+ 	};
+ }
+ 
+@@ -538,46 +633,242 @@ static u32 gs_chunk_qwords(const union gif_data *cmd, u32 qwords, u32 max)
+ 	return chunk;
+ }
+ 
+-static int gs_stream_commands(struct gs_submit_ctx *ctx,
+-			      const union gif_data *cmd, u32 qwords)
++/* Sequence numbers are compared with wrap-around in mind. */
++static bool gs_seq_done(u32 completed, u32 sequence)
+ {
+-	struct gs_device *gs = ctx->gs;
+-	u32 done = 0;
++	return (s32)(completed - sequence) >= 0;
++}
++
++/**
++ * gs_slot_get - acquire a command slot whose previous DMA kick has completed
++ * @gs: driver device
++ * @slot: out, the acquired slot
++ *
++ * Called with gs->submit_lock held; may sleep until a slot drains.
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
++static int gs_slot_get(struct gs_device *gs, struct gs_submit_slot **slot)
++{
++	struct gs_submit_slot *next = &gs->ring.slot[gs->ring.next];
+ 	int err;
+ 
+-	/*
+-	 * Bind FRAME and ZBUF once, in a packet of its own, so that the
+-	 * remaining chunks can be split at GIF packet boundaries.
+-	 */
+-	gs_emit_env(ctx, (union gif_data *)gs->package.buffer);
+-	err = gif_submit((union gif_data *)gs->package.buffer, GS_ENV_QWORDS);
++	if (next->sequence &&
++	    !gs_seq_done(READ_ONCE(gs->completed), next->sequence)) {
++		err = wait_event_interruptible(gs->submit_wq,
++			gs_seq_done(READ_ONCE(gs->completed), next->sequence));
++		if (err)
++			return err;
++	}
++
++	gs->ring.next = (gs->ring.next + 1) % GS_SUBMIT_SLOTS;
++	*slot = next;
++
++	return 0;
++}
++
++/**
++ * gs_kick_buffer - hand a display list to the GIF channel
++ * @gs: driver device
++ * @buffer: DMA-visible packet buffer
++ * @qwords: number of quadwords to transfer
++ * @sync: wait for the transfer to complete before returning
++ * @sequence: out, sequence number assigned to the kick
++ *
++ * Every GIF transfer, asynchronous three-dimensional submission and
++ * synchronous two-dimensional operation alike, is recorded in the kick FIFO
++ * before the DMA engine starts, so that each completion interrupt accounts
++ * for exactly one fence.
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
++int gs_kick_buffer(struct gs_device *gs, union package *buffer, u32 qwords,
++		   bool sync, u32 *sequence)
++{
++	const u32 seq = gs->sequence + 1;
++	unsigned long flags;
++	u32 slot;
++	int err;
++
++	spin_lock_irqsave(&gs->kick.lock, flags);
++	if (gs->kick.tail - gs->kick.head >= GS_SUBMIT_KICKS) {
++		spin_unlock_irqrestore(&gs->kick.lock, flags);
++		return -EBUSY;
++	}
++	slot = gs->kick.tail % GS_SUBMIT_KICKS;
++	gs->kick.sequence[slot] = seq;
++	gs->kick.stamp[slot] = jiffies;
++	gs->kick.tail++;
++	spin_unlock_irqrestore(&gs->kick.lock, flags);
++
++	err = gif_submit_async((union gif_data *)buffer, qwords);
++	spin_lock_irqsave(&gs->kick.lock, flags);
++	if (err)
++		gs->kick.tail--;
++	else
++		gs->kick.start++;
++	spin_unlock_irqrestore(&gs->kick.lock, flags);
+ 	if (err)
+ 		return err;
+ 
+-	while (done < qwords) {
+-		union gif_data *stage = (union gif_data *)gs->package.buffer;
+-		u32 chunk = gs_chunk_qwords(cmd + done, qwords - done,
+-					    gs->package.capacity);
++	gs->sequence = seq;
++	if (sequence)
++		*sequence = seq;
+ 
+-		if (!chunk)
+-			return -EINVAL;
++	if (sync)
++		return gs_wait_sequence(gs, seq, 0);
++
++	return 0;
++}
++
++static int gs_kick(struct gs_device *gs, struct gs_submit_slot *slot,
++		   u32 qwords, u32 *sequence)
++{
++	u32 seq;
++	int err;
++
++	err = gs_kick_buffer(gs, slot->buffer, qwords, false, &seq);
++	if (err)
++		return err;
++
++	slot->sequence = seq;
++	*sequence = seq;
+ 
+-		memcpy(stage, cmd + done, (size_t)chunk * sizeof(union gif_data));
++	return 0;
++}
+ 
+-		err = gif_submit(stage, chunk);
++static int gs_stream_commands(struct gs_submit_ctx *ctx,
++			      const union gif_data *cmd, u32 qwords,
++			      u32 *sequence)
++{
++	struct gs_device *gs = ctx->gs;
++	bool env_sent = false;
++	u32 done = 0;
++	int err;
++
++	while (done < qwords) {
++		struct gs_submit_slot *slot;
++		union gif_data *p;
++		u32 used = 0, base;
++
++		err = gs_slot_get(gs, &slot);
+ 		if (err)
+ 			return err;
+ 
+-		done += chunk;
++		p = (union gif_data *)slot->buffer;
++
++		/*
++		 * Bind FRAME and ZBUF once, in a packet of its own at the
++		 * start of the first slot.
++		 */
++		if (!env_sent) {
++			gs_emit_env(ctx, p);
++			used = GS_ENV_QWORDS;
++			p += used;
++			env_sent = true;
++		}
++
++		base = used;
++
++		while (done < qwords) {
++			u32 chunk = gs_chunk_qwords(&cmd[done], qwords - done,
++						    slot->capacity - used);
++
++			if (!chunk) {
++				/*
++				 * A single GIF packet that does not fit an
++				 * empty slot cannot be split, as the DMAC
++				 * would lose the packet boundaries.
++				 */
++				if (used == base)
++					return -E2BIG;
++				break;
++			}
++
++			memcpy(p, &cmd[done],
++			       (size_t)chunk * sizeof(union gif_data));
++			p += chunk;
++			used += chunk;
++			done += chunk;
++		}
++
++		err = gs_kick(gs, slot, used, sequence);
++		if (err) {
++			slot->sequence = 0;
++			return err;
++		}
+ 	}
+ 
+ 	return 0;
+ }
+ 
++static void gs_ring_free(struct gs_device *gs)
++{
++	unsigned int i;
++
++	for (i = 0; i < GS_SUBMIT_SLOTS; i++) {
++		if (gs->ring.slot[i].buffer) {
++			free_pages((unsigned long)gs->ring.slot[i].buffer,
++				   gs->ring.order);
++			gs->ring.slot[i].buffer = NULL;
++		}
++	}
++}
++
++/**
++ * gs_ring_init - allocate the asynchronous command slot buffers
++ * @gs: driver device
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
++int gs_ring_init(struct gs_device *gs)
++{
++	unsigned int order, i;
++
++	for (order = GS_SUBMIT_SLOT_ORDER; ; order--) {
++		gs->ring.order = order;
++
++		for (i = 0; i < GS_SUBMIT_SLOTS; i++) {
++			gs->ring.slot[i].buffer = (union package *)
++				__get_free_pages(GFP_DMA | __GFP_NOWARN, order);
++			if (!gs->ring.slot[i].buffer)
++				break;
++		}
++
++		if (i == GS_SUBMIT_SLOTS)
++			break;
++
++		gs_ring_free(gs);
++		if (order == 2)
++			return -ENOMEM;
++	}
++
++	for (i = 0; i < GS_SUBMIT_SLOTS; i++) {
++		gs->ring.slot[i].capacity =
++			(PAGE_SIZE << order) / sizeof(union package);
++		gs->ring.slot[i].sequence = 0;
++	}
++
++	return 0;
++}
++
++void gs_ring_fini(struct gs_device *gs)
++{
++	gs_ring_free(gs);
++}
++
+ int gs_submit_init(struct gs_device *gs)
+ {
+ 	mutex_init(&gs->submit_lock);
++	init_waitqueue_head(&gs->submit_wq);
++	spin_lock_init(&gs->kick.lock);
+ 	gs->sequence = 0;
++	gs->completed = 0;
++	gs->kick.head = 0;
++	gs->kick.start = 0;
++	gs->kick.tail = 0;
++	gs->ring.next = 0;
++
+ 	return 0;
+ }
+ 
+@@ -585,9 +876,124 @@ void gs_submit_fini(struct gs_device *gs)
+ {
+ }
+ 
++/**
++ * gs_dma_complete - retire the GIF DMA transfers that have finished
++ * @gs: driver device
++ *
++ * Called from the DMA interrupt handler. Interrupts need not be one per kick,
++ * because several transfers can finish before the handler runs, so the channel
++ * state decides instead: transfers are serialised, hence the started kicks are
++ * a prefix of the FIFO and every started kick but the one the engine is busy
++ * with has completed.
++ */
++void gs_dma_complete(struct gs_device *gs)
++{
++	unsigned long flags;
++	u32 limit, seq = 0;
++
++	spin_lock_irqsave(&gs->kick.lock, flags);
++
++	limit = gs->kick.start;
++	if (gif_busy() && (s32)(limit - gs->kick.head) > 0)
++		limit--;	/* the newest started kick is still running */
++
++	while ((s32)(limit - gs->kick.head) > 0) {
++		seq = gs->kick.sequence[gs->kick.head % GS_SUBMIT_KICKS];
++		gs->kick.head++;
++	}
++	if (seq)
++		WRITE_ONCE(gs->completed, seq);
++	spin_unlock_irqrestore(&gs->kick.lock, flags);
++
++	if (seq)
++		wake_up_all(&gs->submit_wq);
++}
++
++/**
++ * gs_dma_drain - recover from a lost completion interrupt
++ * @gs: driver device
++ *
++ * Retires kicks that were submitted more than a second ago while the GIF
++ * channel is idle. A kick that has not started yet cannot be that old,
++ * because gs_kick_buffer() gives up on starting a transfer after one
++ * second.
++ */
++static void gs_dma_drain(struct gs_device *gs)
++{
++	const unsigned long age = msecs_to_jiffies(1000);
++	unsigned long flags;
++	u32 seq = 0;
++
++	spin_lock_irqsave(&gs->kick.lock, flags);
++	while (gs->kick.head != gs->kick.tail) {
++		const u32 slot = gs->kick.head % GS_SUBMIT_KICKS;
++
++		if (time_before(jiffies, gs->kick.stamp[slot] + age))
++			break;
++
++		seq = gs->kick.sequence[slot];
++		gs->kick.head++;
++	}
++	if (seq)
++		WRITE_ONCE(gs->completed, seq);
++	spin_unlock_irqrestore(&gs->kick.lock, flags);
++
++	if (seq)
++		wake_up_all(&gs->submit_wq);
++}
++
++/**
++ * gs_wait_sequence - wait until a DMA kick sequence has completed
++ * @gs: driver device
++ * @sequence: sequence number to wait for
++ * @timeout_ns: timeout in nanoseconds, 0 for the default timeout
++ *
++ * A lost interrupt is recovered when the GIF channel has drained, because
++ * then all outstanding kicks have completed even if their interrupts were
++ * not delivered.
++ *
++ * Return: 0 on success, -ETIMEDOUT on timeout, -ERESTARTSYS if interrupted
++ */
++int gs_wait_sequence(struct gs_device *gs, u32 sequence, u64 timeout_ns)
++{
++	const unsigned long timeout = timeout_ns ?
++		nsecs_to_jiffies(timeout_ns) :
++		msecs_to_jiffies(GS_WAIT_TIMEOUT_MS);
++	const unsigned long deadline = jiffies + timeout;
++
++	for (;;) {
++		long ret;
++
++		if (gs_seq_done(READ_ONCE(gs->completed), sequence))
++			return 0;
++
++		ret = wait_event_interruptible_timeout(gs->submit_wq,
++			gs_seq_done(READ_ONCE(gs->completed), sequence),
++			msecs_to_jiffies(GS_WAIT_POLL_MS));
++		if (ret > 0)
++			return 0;
++		if (ret < 0)
++			return -ERESTARTSYS;
++
++		/*
++		 * Timeout of one poll interval. A lost interrupt never
++		 * advances the in-flight count, so the channel being idle is
++		 * what tells us that the transfers have in fact finished.
++		 */
++		if (!gif_busy()) {
++			gs_dma_drain(gs);
++			continue;
++		}
++
++		if (time_after(jiffies, deadline))
++			return -ETIMEDOUT;
++	}
++}
++
+ int gs_submit_commands(struct gs_device *gs, struct drm_file *file_priv,
+ 		       u32 cmd_handle, u32 cmd_offset, u32 cmd_qwords,
+ 		       u32 res_count, const u32 __user *res_handles,
++		       u32 target_handle, u32 zbuf_handle, u32 flags,
+ 		       u32 *sequence)
+ {
+ 	struct gs_submit_ctx ctx = { .gs = gs };
+@@ -597,8 +1003,12 @@ int gs_submit_commands(struct gs_device *gs, struct drm_file *file_priv,
+ 	u32 handles[GS_SUBMIT_MAX_RESOURCES];
+ 	union gif_data *cmdbuf = NULL;
+ 	union gif_data *buf;
++	u32 last = gs->sequence;
+ 	int err, i;
+ 
++	if (flags & ~DRM_GS_SUBMIT_SYNC)
++		return -EINVAL;
++
+ 	if (res_count > GS_SUBMIT_MAX_RESOURCES)
+ 		return -EINVAL;
+ 
+@@ -626,12 +1036,30 @@ int gs_submit_commands(struct gs_device *gs, struct drm_file *file_priv,
+ 		}
+ 		ctx.res[ctx.res_count] = to_gs_gem_obj(obj);
+ 		ctx.res_count++;
+-		if (!ctx.res[i]->res.valid) {
++		if (!ctx.res[ctx.res_count - 1]->res.valid) {
+ 			err = -EINVAL;
+ 			goto out_put;
+ 		}
+ 	}
+ 
++	if (target_handle) {
++		obj = drm_gem_object_lookup(file_priv, target_handle);
++		if (!obj) {
++			err = -ENOENT;
++			goto out_put;
++		}
++		ctx.target = to_gs_gem_obj(obj);
++	}
++
++	if (zbuf_handle) {
++		obj = drm_gem_object_lookup(file_priv, zbuf_handle);
++		if (!obj) {
++			err = -ENOENT;
++			goto out_put;
++		}
++		ctx.zbuf = to_gs_gem_obj(obj);
++	}
++
+ 	cmd_obj = drm_gem_object_lookup(file_priv, cmd_handle);
+ 	if (!cmd_obj) {
+ 		err = -ENOENT;
+@@ -667,16 +1095,12 @@ int gs_submit_commands(struct gs_device *gs, struct drm_file *file_priv,
+ 	if (err)
+ 		goto out_unmap;
+ 
+-	err = gs_stream_commands(&ctx, buf, cmd_qwords);
+-	if (!err) {
+-		if (!gif_wait())
+-			err = -ETIMEDOUT;
+-		else
+-			gs->sequence++;
+-	}
++	err = gs_stream_commands(&ctx, buf, cmd_qwords, &last);
++	if (!err && (flags & DRM_GS_SUBMIT_SYNC))
++		err = gs_wait_sequence(gs, last, 0);
+ 
+ 	if (!err && sequence)
+-		*sequence = gs->sequence;
++		*sequence = last;
+ 
+ out_unmap:
+ 	vfree(cmdbuf);
+@@ -685,6 +1109,11 @@ int gs_submit_commands(struct gs_device *gs, struct drm_file *file_priv,
+ 	drm_gem_object_put(cmd_obj);
+ out_put:
+ 	mutex_unlock(&gs->submit_lock);
++
++	if (ctx.target)
++		drm_gem_object_put(&ctx.target->base.base);
++	if (ctx.zbuf)
++		drm_gem_object_put(&ctx.zbuf->base.base);
+ 	for (i = 0; i < ctx.res_count; i++)
+ 		drm_gem_object_put(&ctx.res[i]->base.base);
+ 
+diff --git a/drivers/gpu/drm/gs/gs_cmd.h b/drivers/gpu/drm/gs/gs_cmd.h
+index a6ab4dc46..a82401938 100644
+--- a/drivers/gpu/drm/gs/gs_cmd.h
++++ b/drivers/gpu/drm/gs/gs_cmd.h
+@@ -10,18 +10,30 @@
+ 
+ #include <linux/types.h>
+ 
++union package;
++
+ struct drm_device;
+ struct drm_file;
+ struct gs_device;
+ 
+ #define GS_SUBMIT_MAX_RESOURCES 32
+ 
++int gs_ring_init(struct gs_device *gs);
++void gs_ring_fini(struct gs_device *gs);
++
+ int gs_submit_init(struct gs_device *gs);
+ void gs_submit_fini(struct gs_device *gs);
+ 
++int gs_kick_buffer(struct gs_device *gs, union package *buffer, u32 qwords,
++		   bool sync, u32 *sequence);
++
++void gs_dma_complete(struct gs_device *gs);
++int gs_wait_sequence(struct gs_device *gs, u32 sequence, u64 timeout_ns);
++
+ int gs_submit_commands(struct gs_device *gs, struct drm_file *file_priv,
+ 		       u32 cmd_handle, u32 cmd_offset, u32 cmd_qwords,
+ 		       u32 res_count, const u32 __user *res_handles,
++		       u32 target_handle, u32 zbuf_handle, u32 flags,
+ 		       u32 *sequence);
+ 
+ #endif /* GS_CMD_H */
+diff --git a/drivers/gpu/drm/gs/gs_drm.c b/drivers/gpu/drm/gs/gs_drm.c
+index 197635c1a..35a276158 100644
+--- a/drivers/gpu/drm/gs/gs_drm.c
++++ b/drivers/gpu/drm/gs/gs_drm.c
+@@ -47,7 +47,8 @@
+ DEFINE_DRM_GEM_FOPS(gs_driver_fops);
+ 
+ static struct drm_driver gs_driver = {
+-	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC |
++				 DRIVER_RENDER,
+ 
+ 	.fops			 = &gs_driver_fops,
+ 	.ioctls			 = gs_ioctls,
+@@ -70,6 +71,20 @@ static irqreturn_t gs_vsync_irq(int irq, void *arg)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * One interrupt is raised for each GIF DMA transfer. The transfer complete
++ * interrupt is the fence that command slots and DRM_GS_WAIT_SEQ wait for.
++ */
++static irqreturn_t gs_gif_irq(int irq, void *arg)
++{
++	struct gs_device *gs = arg;
++
++	gs_dma_complete(gs);
++	gif_irq_complete();
++
++	return IRQ_HANDLED;
++}
++
+ static int gs_probe(struct platform_device *pdev)
+ {
+ 	struct drm_device *dev;
+@@ -113,6 +128,12 @@ static int gs_probe(struct platform_device *pdev)
+ 	gs->package.capacity = (PAGE_SIZE << gs->package.order) /
+ 			       sizeof(union package);
+ 
++	err = gs_ring_init(gs);
++	if (err) {
++		dev_err(&pdev->dev, "Failed to allocate command ring\n");
++		goto err_package;
++	}
++
+ 	dev = &gs->dev;
+ 	dev->dev_private = gs;
+ 
+@@ -130,21 +151,19 @@ static int gs_probe(struct platform_device *pdev)
+ 	if (err < 0)
+ 		goto err_mode_config;
+ 
+-	/*
+-	 * The GIF asserts DMA completion interrupts that are uninteresting
+-	 * because DMA operations are fast enough to busy-wait for.
+-	 */
+-	disable_irq(IRQ_DMAC_GIF);
+-
+ 	err = request_irq(IRQ_GS_VSYNC, gs_vsync_irq, 0, "gs-vsync", gs);
+ 	if (err)
+-		goto err_enable_gif_irq;
++		goto err_mode_config;
++
++	err = request_irq(IRQ_DMAC_GIF, gs_gif_irq, 0, "gs-gif", gs);
++	if (err)
++		goto err_free_vsync;
+ 
+ 	drm_mode_config_reset(dev);
+ 
+ 	err = drm_dev_register(dev, 0);
+ 	if (err)
+-		goto err_free_vsync;
++		goto err_free_gif;
+ 
+ 	drm_client_setup(dev, NULL);
+ 
+@@ -152,12 +171,14 @@ static int gs_probe(struct platform_device *pdev)
+ 
+ 	return 0;
+ 
++err_free_gif:
++	free_irq(IRQ_DMAC_GIF, gs);
+ err_free_vsync:
+ 	free_irq(IRQ_GS_VSYNC, gs);
+-err_enable_gif_irq:
+-	enable_irq(IRQ_DMAC_GIF);
+ err_mode_config:
+ 	drm_mode_config_cleanup(dev);
++	gs_ring_fini(gs);
++err_package:
+ 	free_pages((unsigned long)gs->package.buffer, gs->package.order);
+ err_vram:
+ 	gs_vram_fini(&gs->vram);
+@@ -173,11 +194,12 @@ static void gs_remove(struct platform_device *pdev)
+ 	drm_dev_unregister(dev);
+ 	drm_mode_config_cleanup(dev);
+ 
+-	if (!gif_wait())
++	if (gif_wait_idle(1000))
+ 		dev_err(&pdev->dev, "Failed to complete GIF DMA transfer\n");
+ 
+-	enable_irq(IRQ_DMAC_GIF);
++	free_irq(IRQ_DMAC_GIF, gs);
+ 
++	gs_ring_fini(gs);
+ 	free_pages((unsigned long)gs->package.buffer, gs->package.order);
+ 	gs_vram_fini(&gs->vram);
+ }
+diff --git a/drivers/gpu/drm/gs/gs_drm.h b/drivers/gpu/drm/gs/gs_drm.h
+index 96c5df3aa..1568a7c89 100644
+--- a/drivers/gpu/drm/gs/gs_drm.h
++++ b/drivers/gpu/drm/gs/gs_drm.h
+@@ -15,6 +15,8 @@
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_plane.h>
+ #include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/wait.h>
+ 
+ #include <uapi/asm/gif.h>
+ 
+@@ -28,6 +30,23 @@ union package {
+ 	union gif_data gif;
+ };
+ 
++/* Command slots that can be in flight at once. */
++#define GS_SUBMIT_SLOTS		4
++/* Outstanding DMA kicks tracked for completion. */
++#define GS_SUBMIT_KICKS		16
++
++/**
++ * struct gs_submit_slot - DMA command buffer for asynchronous submission
++ * @buffer: DMA-visible GIF packet buffer
++ * @capacity: maximum number of 128-bit quadwords
++ * @sequence: sequence of the DMA kick that last used the slot, 0 if free
++ */
++struct gs_submit_slot {
++	union package *buffer;
++	u32 capacity;
++	u32 sequence;
++};
++
+ /**
+  * struct gs_device - driver specific structure
+  * @dev: DRM device
+@@ -35,13 +54,23 @@ union package {
+  * @plane: primary plane
+  * @encoder: display encoder
+  * @connector: display connector
+- * @package: tags and data for the GIF
++ * @package: staging tags and data for synchronous operations
+  * @package.capacity: maximum number of GIF packages in 16-byte units
+  * @package.order: page order of the DMA package buffer
+  * @package.buffer: DMA buffer for GIF packages
++ * @ring: asynchronous submission slots
++ * @ring.order: page order of each slot buffer
++ * @ring.next: next slot to use
+  * @vram: Graphics Synthesizer local memory allocator
+- * @submit_lock: serialises validated command submission
+- * @sequence: last submitted command sequence number
++ * @submit_lock: serialises command submission and VRAM binding
++ * @sequence: last DMA kick sequence number
++ * @completed: last DMA kick sequence number known to have completed
++ * @submit_wq: waits for slot or sequence completion
++ * @kick: FIFO of sequence numbers for the DMA kicks in flight
++ * @kick.lock: protects the kick FIFO and @completed
++ * @kick.stamp: submission time of each kick, for interrupt loss recovery
++ * @kick.start: kicks the DMA engine has been given; because transfers are
++ *	serialised, the started kicks are always a prefix of the FIFO
+  * @scanout: framebuffer currently bound as FRAME by the driver
+  */
+ struct gs_device {
+@@ -58,10 +87,28 @@ struct gs_device {
+ 		union package *buffer;
+ 	} package;
+ 
++	struct {
++		struct gs_submit_slot slot[GS_SUBMIT_SLOTS];
++		unsigned int order;
++		unsigned int next;
++	} ring;
++
+ 	struct gs_vram vram;
+ 
+ 	struct mutex submit_lock;
+ 	u32 sequence;
++	u32 completed;
++	wait_queue_head_t submit_wq;
++
++	struct {
++		spinlock_t lock;
++		u32 sequence[GS_SUBMIT_KICKS];
++		unsigned long stamp[GS_SUBMIT_KICKS];
++		u32 head;
++		u32 start;
++		u32 tail;
++	} kick;
++
+ 	struct drm_framebuffer *scanout;
+ };
+ 
+diff --git a/drivers/gpu/drm/gs/gs_gem.c b/drivers/gpu/drm/gs/gs_gem.c
+index 13c2a3b0c..3d47733f9 100644
+--- a/drivers/gpu/drm/gs/gs_gem.c
++++ b/drivers/gpu/drm/gs/gs_gem.c
+@@ -9,6 +9,7 @@
+ #include <drm/drm_gem.h>
+ #include <drm/drm_gem_shmem_helper.h>
+ 
++#include "gs_cmd.h"
+ #include "gs_drm.h"
+ #include "gs_gem.h"
+ 
+@@ -17,16 +18,19 @@ static void gs_gem_free(struct drm_gem_object *obj)
+ 	struct gs_device *gs = obj->dev->dev_private;
+ 	struct gs_gem_object *gs_obj = to_gs_gem_obj(obj);
+ 
++	/*
++	 * A submission in flight addresses this block by its position in GS
++	 * local memory, not by the buffer, so let the pipeline drain before
++	 * the block can be handed to another buffer.
++	 */
++	if (gs && gs_obj->vram)
++		gs_wait_sequence(gs, READ_ONCE(gs->sequence), 0);
++
+ 	if (gs && gs_obj->vram)
+ 		gs_vram_free(&gs->vram, gs_obj->vram);
+ 
+-	if (gs && gs_obj->res.valid) {
+-		if (gs_obj->res.data)
+-			gs_vram_free(&gs->vram, gs_obj->res.data);
+-		if (gs_obj->res.clut)
+-			gs_vram_free(&gs->vram, gs_obj->res.clut);
+-		gs_obj->res.valid = false;
+-	}
++	if (gs && gs_obj->res.clut)
++		gs_vram_free(&gs->vram, gs_obj->res.clut);
+ 
+ 	drm_gem_shmem_free(&gs_obj->base);
+ }
+@@ -55,4 +59,3 @@ struct drm_gem_object *gs_gem_create_object(struct drm_device *dev, size_t size)
+ 
+ 	return &obj->base.base;
+ }
+-
+diff --git a/drivers/gpu/drm/gs/gs_gem.h b/drivers/gpu/drm/gs/gs_gem.h
+index cb27d02d3..5f924952a 100644
+--- a/drivers/gpu/drm/gs/gs_gem.h
++++ b/drivers/gpu/drm/gs/gs_gem.h
+@@ -25,8 +25,7 @@ struct drm_gem_object;
+  * @psm: pixel storage mode
+  * @width: width in pixels
+  * @height: height in pixels
+- * @tbw: texture base width in 64-pixel units
+- * @data: GS local-memory block for the pixels
++ * @tbw: buffer width in 64-pixel units
+  * @clut: optional GS local-memory block for the CLUT
+  * @clut_psm: CLUT pixel storage mode
+  * @clut_entries: number of CLUT entries
+@@ -37,16 +36,26 @@ struct gs_resource {
+ 	u32 width;
+ 	u32 height;
+ 	u32 tbw;
+-	struct gs_vram_block *data;
+ 	struct gs_vram_block *clut;
+ 	enum gs_psm clut_psm;
+ 	u32 clut_entries;
+ };
+ 
++/**
++ * struct gs_gem_object - GEM buffer with an optional GS local-memory block
++ * @base: shmem GEM object
++ * @vram: GS local-memory block, one per bound buffer
++ * @res: resource geometry and CLUT
++ * @pitch: row stride in bytes of the bound buffer
++ * @resident: GS local memory holds the authoritative contents, so plane
++ *            updates must not upload the CPU mapping over it
++ */
+ struct gs_gem_object {
+ 	struct drm_gem_shmem_object base;
+ 	struct gs_vram_block *vram;
+ 	struct gs_resource res;
++	u32 pitch;
++	bool resident;
+ };
+ 
+ static inline struct gs_gem_object *to_gs_gem_obj(struct drm_gem_object *obj)
+@@ -54,6 +63,32 @@ static inline struct gs_gem_object *to_gs_gem_obj(struct drm_gem_object *obj)
+ 	return container_of(obj, struct gs_gem_object, base.base);
+ }
+ 
++/* Number of bytes per pixel for the pixel storage modes we can scan out. */
++static inline u32 gs_psm_cpp(enum gs_psm psm)
++{
++	switch (psm) {
++	case gs_psm_ct32:
++	case gs_psm_ct24:
++	case gs_psm_z32:
++	case gs_psm_z24:
++		return 4;
++	case gs_psm_ct16:
++	case gs_psm_ct16s:
++	case gs_psm_z16:
++	case gs_psm_z16s:
++		return 2;
++	default:
++		return 0;
++	}
++}
++
++/* Is this a pixel storage mode that FRAME can scan out or render into? */
++static inline bool gs_psm_is_color(enum gs_psm psm)
++{
++	return psm == gs_psm_ct32 || psm == gs_psm_ct24 ||
++	       psm == gs_psm_ct16 || psm == gs_psm_ct16s;
++}
++
+ struct drm_gem_object *gs_gem_create_object(struct drm_device *dev, size_t size);
+ 
+ #endif /* GS_GEM_H */
+diff --git a/drivers/gpu/drm/gs/gs_ioctl.c b/drivers/gpu/drm/gs/gs_ioctl.c
+index f6c981cea..ab47232ea 100644
+--- a/drivers/gpu/drm/gs/gs_ioctl.c
++++ b/drivers/gpu/drm/gs/gs_ioctl.c
+@@ -11,59 +11,73 @@
+ 
+ #include <drm/drm_device.h>
+ #include <drm/drm_file.h>
++#include <drm/drm_fourcc.h>
+ #include <drm/drm_gem.h>
+ #include <drm/drm_ioctl.h>
+ 
+ #include <uapi/asm/gs.h>
+ #include <uapi/drm/gs_drm.h>
+ 
+-#include <drm/drm_fourcc.h>
+-
++#include "gs_accel.h"
+ #include "gs_cmd.h"
+ #include "gs_drm.h"
+ #include "gs_gem.h"
+ #include "gs_vram.h"
+ 
++/* Bytes per pixel for pitch arithmetic; zero for 4-bit pixel modes. */
++static u32 gs_psm_bytes(enum gs_psm psm)
++{
++	switch (psm) {
++	case gs_psm_ct32:
++	case gs_psm_ct24:
++	case gs_psm_gpu24:
++	case gs_psm_z32:
++	case gs_psm_z24:
++		return 4;
++	case gs_psm_ct16:
++	case gs_psm_ct16s:
++	case gs_psm_z16:
++	case gs_psm_z16s:
++		return 2;
++	case gs_psm_t8:
++	case gs_psm_t8h:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
+ static int gs_get_param_ioctl(struct drm_device *dev, void *data,
+ 			      struct drm_file *file_priv)
+ {
++	struct gs_device *gs = dev->dev_private;
+ 	struct drm_gs_get_param *args = data;
+ 
+ 	switch (args->param) {
+ 	case DRM_GS_PARAM_VRAM_SIZE:
+ 		args->value = GS_MEMORY_SIZE;
+ 		return 0;
+-	case DRM_GS_PARAM_VRAM_FREE: {
+-		struct gs_device *gs = dev->dev_private;
+-
++	case DRM_GS_PARAM_VRAM_FREE:
+ 		args->value = gs_vram_free_size(&gs->vram);
+ 		return 0;
+-	}
+ 	case DRM_GS_PARAM_NUM_PORTS:
+ 		args->value = 2;
+ 		return 0;
+-	case DRM_GS_PARAM_SCANOUT_WIDTH: {
+-		struct gs_device *gs = dev->dev_private;
+-
++	case DRM_GS_PARAM_SCANOUT_WIDTH:
+ 		args->value = gs->scanout ? gs->scanout->width : 0;
+ 		return 0;
+-	}
+-	case DRM_GS_PARAM_SCANOUT_HEIGHT: {
+-		struct gs_device *gs = dev->dev_private;
+-
++	case DRM_GS_PARAM_SCANOUT_HEIGHT:
+ 		args->value = gs->scanout ? gs->scanout->height : 0;
+ 		return 0;
+-	}
+-	case DRM_GS_PARAM_SCANOUT_FOURCC: {
+-		struct gs_device *gs = dev->dev_private;
+-
+-		args->value = gs->scanout ?
+-			gs->scanout->format->format : 0;
++	case DRM_GS_PARAM_SCANOUT_FOURCC:
++		args->value = gs->scanout ? gs->scanout->format->format : 0;
+ 		return 0;
+-	}
+ 	case DRM_GS_PARAM_VU1:
+ 		args->value = 0;	/* VU1 submission not implemented */
+ 		return 0;
++	case DRM_GS_PARAM_SEQUENCE:
++		args->value = READ_ONCE(gs->completed);
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -87,6 +101,44 @@ static int gs_wait_bo_ioctl(struct drm_device *dev, void *data,
+ 	return ret > 0 ? 0 : -ETIMEDOUT;
+ }
+ 
++static int gs_wait_seq_ioctl(struct drm_device *dev, void *data,
++			     struct drm_file *file_priv)
++{
++	struct gs_device *gs = dev->dev_private;
++	struct drm_gs_wait_seq *args = data;
++
++	return gs_wait_sequence(gs, args->sequence, args->timeout_ns);
++}
++
++static int gs_bo_mark_ioctl(struct drm_device *dev, void *data,
++			    struct drm_file *file_priv)
++{
++	struct drm_gs_bo_mark *args = data;
++	struct drm_gem_object *obj;
++	struct gs_gem_object *gs_obj;
++	int err = 0;
++
++	if (!args->flags ||
++	    (args->flags & ~(DRM_GS_BO_GPU_RESIDENT | DRM_GS_BO_CPU_DIRTY)) ||
++	    args->flags == (DRM_GS_BO_GPU_RESIDENT | DRM_GS_BO_CPU_DIRTY))
++		return -EINVAL;
++
++	obj = drm_gem_object_lookup(file_priv, args->handle);
++	if (!obj)
++		return -ENOENT;
++
++	gs_obj = to_gs_gem_obj(obj);
++
++	if (args->flags & DRM_GS_BO_GPU_RESIDENT)
++		gs_obj->resident = true;
++	else
++		gs_obj->resident = false;
++
++	drm_gem_object_put(obj);
++
++	return err;
++}
++
+ static int gs_resource_create_ioctl(struct drm_device *dev, void *data,
+ 				    struct drm_file *file_priv)
+ {
+@@ -94,22 +146,41 @@ static int gs_resource_create_ioctl(struct drm_device *dev, void *data,
+ 	struct drm_gs_resource_create *args = data;
+ 	struct drm_gem_object *obj;
+ 	struct gs_gem_object *gs_obj;
+-	struct gs_vram_block *data_block, *clut_block = NULL;
++	struct gs_vram_block *vram, *clut = NULL;
+ 	enum gs_psm psm = args->psm;
+-	u32 tbw, clut_width = 0, clut_height = 0;
++	const u32 bpp = gs_psm_bytes(psm);
++	u32 pitch, tbw, alloc_width, clut_width = 0, clut_height = 0;
+ 	int err;
+ 
+-	if (args->flags)
++	if (args->flags & ~DRM_GS_RESOURCE_SCANOUT)
++		return -EINVAL;
++
++	if (!args->width || !args->height ||
++	    args->width > 2048 || args->height > 2048)
+ 		return -EINVAL;
+ 
+ 	if (!gs_vram_pages(psm, args->width, args->height))
+ 		return -EINVAL;
+ 
+-	tbw = args->tbw ? args->tbw : DIV_ROUND_UP(args->width,
+-						  GS_FB_PAGE_WIDTH);
+-	if (tbw > 63)
++	if (bpp) {
++		pitch = args->pitch ? args->pitch : args->width * bpp;
++		if (pitch < args->width * bpp)
++			return -EINVAL;
++		tbw = args->tbw ? args->tbw :
++			DIV_ROUND_UP(pitch, 64 * bpp);
++	} else {
++		/* 4-bit texture modes count 64 pixels per TBW unit. */
++		pitch = args->pitch ? args->pitch :
++			DIV_ROUND_UP(args->width, 2);
++		tbw = args->tbw ? args->tbw :
++			DIV_ROUND_UP(args->width, 64);
++	}
++
++	if (!tbw || tbw > 63)
+ 		return -EINVAL;
+ 
++	alloc_width = bpp ? tbw * 64 : args->width;
++
+ 	if (args->clut_entries) {
+ 		if (args->clut_psm != gs_psm_ct32 &&
+ 		    args->clut_psm != gs_psm_ct16)
+@@ -127,36 +198,54 @@ static int gs_resource_create_ioctl(struct drm_device *dev, void *data,
+ 	gs_obj = to_gs_gem_obj(obj);
+ 
+ 	mutex_lock(&gs->submit_lock);
++
+ 	if (gs_obj->res.valid) {
+-		err = -EEXIST;
++		/* A second bind must describe the same geometry. */
++		if (gs_obj->res.psm != psm ||
++		    gs_obj->res.width != args->width ||
++		    gs_obj->res.height != args->height ||
++		    gs_obj->res.tbw != tbw) {
++			err = -EBUSY;
++			goto out;
++		}
++
++		gs_obj->resident = !!(args->flags & DRM_GS_RESOURCE_SCANOUT);
++		args->vram_offset = gs_vram_block_offset(gs_obj->vram);
++		args->vram_size = gs_vram_block_size(gs_obj->vram);
++		err = 0;
+ 		goto out;
+ 	}
+ 
+-	data_block = gs_vram_alloc(&gs->vram, psm, args->width, args->height);
+-	if (IS_ERR(data_block)) {
+-		err = PTR_ERR(data_block);
++	vram = gs_vram_alloc(&gs->vram, psm, alloc_width, args->height);
++	if (IS_ERR(vram)) {
++		err = PTR_ERR(vram);
+ 		goto out;
+ 	}
+ 
+ 	if (clut_height) {
+-		clut_block = gs_vram_alloc(&gs->vram, args->clut_psm,
+-					   clut_width, clut_height);
+-		if (IS_ERR(clut_block)) {
+-			err = PTR_ERR(clut_block);
+-			gs_vram_free(&gs->vram, data_block);
++		clut = gs_vram_alloc(&gs->vram, args->clut_psm,
++				     clut_width, clut_height);
++		if (IS_ERR(clut)) {
++			err = PTR_ERR(clut);
++			gs_vram_free(&gs->vram, vram);
+ 			goto out;
+ 		}
+ 	}
+ 
++	gs_obj->vram = vram;
++	gs_obj->pitch = pitch;
++	gs_obj->resident = !!(args->flags & DRM_GS_RESOURCE_SCANOUT);
+ 	gs_obj->res.valid = true;
+ 	gs_obj->res.psm = psm;
+ 	gs_obj->res.width = args->width;
+ 	gs_obj->res.height = args->height;
+ 	gs_obj->res.tbw = tbw;
+-	gs_obj->res.data = data_block;
+-	gs_obj->res.clut = clut_block;
++	gs_obj->res.clut = clut;
+ 	gs_obj->res.clut_psm = args->clut_psm;
+ 	gs_obj->res.clut_entries = args->clut_entries;
++
++	args->vram_offset = gs_vram_block_offset(vram);
++	args->vram_size = gs_vram_block_size(vram);
+ 	err = 0;
+ 
+ out:
+@@ -181,16 +270,27 @@ static int gs_resource_destroy_ioctl(struct drm_device *dev, void *data,
+ 	gs_obj = to_gs_gem_obj(obj);
+ 
+ 	mutex_lock(&gs->submit_lock);
++
+ 	if (!gs_obj->res.valid) {
+ 		err = -EINVAL;
+ 		goto out;
+ 	}
+ 
+-	gs_vram_free(&gs->vram, gs_obj->res.data);
++	/* The display engine may still be scanning out this buffer. */
++	if (gs->scanout && gs->scanout->obj[0] == &gs_obj->base.base) {
++		err = -EBUSY;
++		goto out;
++	}
++
++	/* A pending display list may still address this block. */
++	gs_wait_sequence(gs, READ_ONCE(gs->sequence), 0);
++
++	gs_vram_free(&gs->vram, gs_obj->vram);
++	gs_obj->vram = NULL;
++
+ 	if (gs_obj->res.clut)
+ 		gs_vram_free(&gs->vram, gs_obj->res.clut);
+ 
+-	gs_obj->res.data = NULL;
+ 	gs_obj->res.clut = NULL;
+ 	gs_obj->res.valid = false;
+ 
+@@ -208,14 +308,15 @@ static int gs_submit_ioctl(struct drm_device *dev, void *data,
+ 	u32 sequence = 0;
+ 	int err;
+ 
+-	if (args->flags)
++	if (args->flags & ~DRM_GS_SUBMIT_SYNC)
+ 		return -EINVAL;
+ 
+ 	err = gs_submit_commands(gs, file_priv, args->cmd_handle,
+ 				 args->cmd_offset, args->cmd_qwords,
+ 				 args->res_count,
+ 				 (const u32 __user *)(unsigned long)args->res_handles,
+-				 &sequence);
++				 args->target_handle, args->zbuf_handle,
++				 args->flags, &sequence);
+ 	if (err)
+ 		return err;
+ 
+@@ -223,6 +324,42 @@ static int gs_submit_ioctl(struct drm_device *dev, void *data,
+ 	return 0;
+ }
+ 
++static int gs_accel_ioctl(struct drm_device *dev, void *data,
++			  struct drm_file *file_priv)
++{
++	struct gs_device *gs = dev->dev_private;
++	struct drm_gs_accel *args = data;
++	struct drm_gem_object *obj_ref, *src_ref = NULL;
++	struct gs_gem_object *obj, *src = NULL;
++	int err;
++
++	if (args->flags)
++		return -EINVAL;
++
++	obj_ref = drm_gem_object_lookup(file_priv, args->bo_handle);
++	if (!obj_ref)
++		return -ENOENT;
++
++	obj = to_gs_gem_obj(obj_ref);
++
++	if (args->op == DRM_GS_OP_COPY) {
++		src_ref = drm_gem_object_lookup(file_priv, args->src_handle);
++		if (!src_ref) {
++			err = -ENOENT;
++			goto out;
++		}
++		src = to_gs_gem_obj(src_ref);
++	}
++
++	err = gs_accel_submit(gs, obj, src, args);
++
++out:
++	if (src_ref)
++		drm_gem_object_put(src_ref);
++	drm_gem_object_put(obj_ref);
++	return err;
++}
++
+ const struct drm_ioctl_desc gs_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(GS_GET_PARAM, gs_get_param_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(GS_WAIT_BO, gs_wait_bo_ioctl, DRM_RENDER_ALLOW),
+@@ -231,5 +368,7 @@ const struct drm_ioctl_desc gs_ioctls[] = {
+ 			  DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(GS_RESOURCE_DESTROY, gs_resource_destroy_ioctl,
+ 			  DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(GS_ACCEL, gs_accel_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(GS_WAIT_SEQ, gs_wait_seq_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(GS_BO_MARK, gs_bo_mark_ioctl, DRM_RENDER_ALLOW),
+ };
+-
+diff --git a/drivers/gpu/drm/gs/gs_ioctl.h b/drivers/gpu/drm/gs/gs_ioctl.h
+index 01915e7d2..18a54f821 100644
+--- a/drivers/gpu/drm/gs/gs_ioctl.h
++++ b/drivers/gpu/drm/gs/gs_ioctl.h
+@@ -5,7 +5,7 @@
+ #include <drm/drm_ioctl.h>
+ 
+ extern const struct drm_ioctl_desc gs_ioctls[];
+-#define GS_IOCTL_COUNT 5
++#define GS_IOCTL_COUNT 8
+ 
+ #endif /* GS_IOCTL_H */
+ 
+diff --git a/drivers/gpu/drm/gs/gs_plane.c b/drivers/gpu/drm/gs/gs_plane.c
+index 923c72022..3aa714ec9 100644
+--- a/drivers/gpu/drm/gs/gs_plane.c
++++ b/drivers/gpu/drm/gs/gs_plane.c
+@@ -19,6 +19,7 @@
+ #include <drm/drm_atomic_helper.h>
+ 
+ #include "gs_crtc.h"
++#include "gs_gem.h"
+ #include "gs_plane.h"
+ #include "gs_transfer.h"
+ 
+@@ -81,7 +82,13 @@ static void gs_plane_atomic_update(struct drm_plane *plane,
+ 		return;
+ 	}
+ 
+-	gs_upload_fb(gs, pstate->fb);
++	/*
++	 * Buffers that the Graphics Synthesizer renders into are marked
++	 * resident: their CPU mapping is stale, so uploading it would
++	 * overwrite the rendered frame.
++	 */
++	if (!to_gs_gem_obj(pstate->fb->obj[0])->resident)
++		gs_upload_fb(gs, pstate->fb);
+ 	gs_set_scanout(gs, pstate->fb);
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/gs/gs_transfer.c b/drivers/gpu/drm/gs/gs_transfer.c
+index fd1d4cc15..70121de00 100644
+--- a/drivers/gpu/drm/gs/gs_transfer.c
++++ b/drivers/gpu/drm/gs/gs_transfer.c
+@@ -20,6 +20,7 @@
+ 
+ #include <uapi/asm/gs.h>
+ 
++#include "gs_cmd.h"
+ #include "gs_drm.h"
+ #include "gs_gem.h"
+ #include "gs_transfer.h"
+@@ -61,6 +62,27 @@ static u32 gs_fb_bpp(const struct drm_framebuffer *fb)
+ 	return fb->format->cpp[0] * 8;
+ }
+ 
++/**
++ * gs_fb_fbw - FRAME/DISPFB buffer width of a framebuffer
++ * @fb: framebuffer
++ * @psm: pixel storage mode
++ *
++ * GS measures the buffer width in 64-pixel units, independently of the pixel
++ * size, so a 640-pixel CT16 buffer and a 640-pixel CT32 buffer have the same
++ * FBW: the pitch divided by 64 pixels times the pixel size.
++ *
++ * Return: buffer width in 64-pixel units
++ */
++static u32 gs_fb_fbw(const struct drm_framebuffer *fb, enum gs_psm psm)
++{
++	const u32 cpp = gs_psm_cpp(psm);
++
++	if (!cpp)
++		return 0;
++
++	return DIV_ROUND_UP(fb->pitches[0], GS_FB_PAGE_WIDTH * cpp);
++}
++
+ /*
+  * GS PSMCT32 stores A:B:G:R, which is DRM_FORMAT_ABGR8888. fbdev asks for
+  * DRM_FORMAT_XRGB8888, so swap red and blue while uploading its console
+@@ -100,6 +122,57 @@ static u32 gs_fb_width(const struct drm_framebuffer *fb, enum gs_psm psm)
+ 	return fb->width & ~(align - 1);
+ }
+ 
++/**
++ * gs_fb_block - GS local-memory block for a framebuffer, optionally allocating
++ * @gs: driver device
++ * @fb: framebuffer
++ * @psm: pixel storage mode
++ * @alloc: allocate a block if the buffer has none yet
++ *
++ * A framebuffer is expected to have been bound with DRM_GS_RESOURCE_CREATE,
++ * in which case its existing block is reused. Otherwise a block of the same
++ * geometry is allocated on demand for scanout. Both cases leave exactly one
++ * block per GEM object.
++ *
++ * Return: VRAM block, or %NULL if unavailable
++ */
++static struct gs_vram_block *gs_fb_block(struct gs_device *gs,
++	struct drm_framebuffer *fb, enum gs_psm psm, bool alloc)
++{
++	struct gs_gem_object *obj = to_gs_gem_obj(fb->obj[0]);
++	const u32 cpp = gs_psm_cpp(psm);
++	const u32 fbw = gs_fb_fbw(fb, psm);
++	const u32 width = fbw * GS_FB_PAGE_WIDTH;
++
++	if (!cpp || !fbw)
++		return NULL;
++
++	if (obj->vram) {
++		if (gs_vram_block_fits(obj->vram, psm, width, fb->height))
++			return obj->vram;
++		DRM_ERROR("VRAM block is too small for %ux%u PSM %u\n",
++			  fb->width, fb->height, psm);
++		return NULL;
++	}
++
++	if (!alloc)
++		return NULL;
++
++	obj->vram = gs_vram_alloc(&gs->vram, psm, width, fb->height);
++	if (IS_ERR(obj->vram)) {
++		struct gs_vram_block *block = obj->vram;
++
++		obj->vram = NULL;
++		DRM_ERROR("Failed to allocate %ux%u PSM %u VRAM\n",
++			  fb->width, fb->height, psm);
++		return ERR_CAST(block);
++	}
++
++	obj->pitch = fb->pitches[0];
++
++	return obj->vram;
++}
++
+ int gs_emit_upload(struct gs_device *gs,
+ 	struct drm_framebuffer *fb, u32 y, u32 x, u32 width,
+ 	const u8 *src, size_t len)
+@@ -107,7 +180,6 @@ int gs_emit_upload(struct gs_device *gs,
+ 	union package *base = (union package *)gs->package.buffer;
+ 	union package *package = base;
+ 	struct gs_gem_object *obj = to_gs_gem_obj(fb->obj[0]);
+-	const u32 fbw = DIV_ROUND_UP(fb->width, GS_FB_PAGE_WIDTH);
+ 	const u32 qwc = len / sizeof(base->gif);
+ 	enum gs_psm psm;
+ 	size_t i;
+@@ -128,10 +200,10 @@ int gs_emit_upload(struct gs_device *gs,
+ 		.addr = gs_addr_bitbltbuf,
+ 		.data.bitbltbuf = {
+ 			.dbp = gs_vram_block_block(obj->vram),
+-			.dbw = fbw,
++			.dbw = gs_fb_fbw(fb, psm),
+ 			.dpsm = psm,
+ 			.sbp = 0,
+-			.sbw = fbw,
++			.sbw = gs_fb_fbw(fb, psm),
+ 			.spsm = psm
+ 		}
+ 	};
+@@ -165,14 +237,26 @@ int gs_emit_upload(struct gs_device *gs,
+ 		       sizeof(base->gif));
+ 	package += qwc;
+ 
+-	return gif_submit((union gif_data *)base, package - base);
++	return gs_kick_buffer(gs, base, package - base, true, NULL);
+ }
+ 
++/**
++ * gs_upload_fb - upload a framebuffer's CPU mapping to GS local memory
++ * @gs: driver device
++ * @fb: framebuffer to upload
++ *
++ * Buffers marked %DRM_GS_BO_GPU_RESIDENT are skipped: their GS local-memory
++ * contents are authoritative and uploading the CPU mapping would overwrite a
++ * frame rendered by the Graphics Synthesizer.
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
+ int gs_upload_fb(struct gs_device *gs, struct drm_framebuffer *fb)
+ {
+ 	struct gs_gem_object *obj;
+ 	struct drm_gem_shmem_object *shmem;
+ 	struct iosys_map map;
++	struct gs_vram_block *block;
+ 	u32 width, height, bpp, rowbytes, x, y;
+ 	enum gs_psm psm;
+ 	bool swizzle;
+@@ -189,20 +273,14 @@ int gs_upload_fb(struct gs_device *gs, struct drm_framebuffer *fb)
+ 	obj = to_gs_gem_obj(fb->obj[0]);
+ 	shmem = &obj->base;
+ 
+-	if (!obj->vram) {
+-		obj->vram = gs_vram_alloc(&gs->vram, psm,
+-					  fb->width, fb->height);
+-		if (IS_ERR(obj->vram)) {
+-			err = PTR_ERR(obj->vram);
+-			obj->vram = NULL;
+-			return err;
+-		}
+-	} else if (!gs_vram_block_fits(obj->vram, psm,
+-				       fb->width, fb->height)) {
+-		DRM_ERROR("VRAM reservation is too small for %ux%u PSM %u\n",
+-			  fb->width, fb->height, psm);
++	if (obj->resident)
++		return 0;
++
++	block = gs_fb_block(gs, fb, psm, true);
++	if (IS_ERR(block))
++		return PTR_ERR(block);
++	if (!block)
+ 		return -EINVAL;
+-	}
+ 
+ 	bpp = gs_fb_bpp(fb);
+ 	width = gs_fb_width(fb, psm);
+@@ -258,10 +336,41 @@ int gs_upload_fb(struct gs_device *gs, struct drm_framebuffer *fb)
+ 	return err;
+ }
+ 
++/**
++ * gs_fb_vram_info - VRAM geometry of a framebuffer for FRAME/DISPFB
++ * @fb: framebuffer
++ * @fbp: out, FRAME FBP page address
++ * @fbw: out, FRAME FBW buffer width in 64-pixel units
++ * @psm: out, FRAME PSM pixel storage mode
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
++int gs_fb_vram_info(struct drm_framebuffer *fb, u32 *fbp, u32 *fbw,
++		    enum gs_psm *psm)
++{
++	struct gs_gem_object *obj;
++
++	if (!fb || !fb->obj[0])
++		return -EINVAL;
++
++	obj = to_gs_gem_obj(fb->obj[0]);
++	if (!obj->vram)
++		return -EINVAL;
++
++	if (gs_fb_psm(fb, psm))
++		return -EINVAL;
++
++	*fbp = gs_vram_block_page(obj->vram);
++	*fbw = gs_fb_fbw(fb, *psm);
++
++	return 0;
++}
++
+ void gs_set_scanout(struct gs_device *gs, struct drm_framebuffer *fb)
+ {
+ 	struct gs_gem_object *obj;
+ 	enum gs_psm psm;
++	u32 fbw;
+ 
+ 	if (!gs || !fb || !fb->obj[0])
+ 		return;
+@@ -273,9 +382,11 @@ void gs_set_scanout(struct gs_device *gs, struct drm_framebuffer *fb)
+ 	if (!obj->vram)
+ 		return;
+ 
++	fbw = gs_fb_fbw(fb, psm);
++
+ 	GS_WRITE_DISPFB1(
+ 		.fbp = gs_vram_block_page(obj->vram),
+-		.fbw = DIV_ROUND_UP(fb->width, GS_FB_PAGE_WIDTH),
++		.fbw = fbw,
+ 		.psm = psm,
+ 		.dbx = 0,
+ 		.dby = 0
+diff --git a/drivers/gpu/drm/gs/gs_transfer.h b/drivers/gpu/drm/gs/gs_transfer.h
+index e550990f0..92008542c 100644
+--- a/drivers/gpu/drm/gs/gs_transfer.h
++++ b/drivers/gpu/drm/gs/gs_transfer.h
+@@ -14,6 +14,8 @@ int gs_fourcc_to_psm(u32 fourcc, enum gs_psm *psm);
+ int gs_emit_upload(struct gs_device *gs, struct drm_framebuffer *fb,
+ 		   u32 y, u32 x, u32 width, const u8 *src, size_t len);
+ int gs_upload_fb(struct gs_device *gs, struct drm_framebuffer *fb);
++int gs_fb_vram_info(struct drm_framebuffer *fb, u32 *fbp, u32 *fbw,
++		    enum gs_psm *psm);
+ void gs_set_scanout(struct gs_device *gs, struct drm_framebuffer *fb);
+ 
+ #endif /* GS_TRANSFER_H */
+diff --git a/drivers/gpu/drm/gs/gs_vram.c b/drivers/gpu/drm/gs/gs_vram.c
+index 9a312bfcd..e2b40f23a 100644
+--- a/drivers/gpu/drm/gs/gs_vram.c
++++ b/drivers/gpu/drm/gs/gs_vram.c
+@@ -23,6 +23,7 @@ struct gs_vram_block {
+ 	enum gs_psm psm;
+ 	u32 width;
+ 	u32 height;
++	u32 fbw;
+ };
+ 
+ /**
+@@ -146,6 +147,7 @@ struct gs_vram_block *gs_vram_alloc(struct gs_vram *vram,
+ 	block->psm = psm;
+ 	block->width = width;
+ 	block->height = height;
++	block->fbw = DIV_ROUND_UP(width, GS_FB_PAGE_WIDTH);
+ 
+ 	mutex_lock(&vram->lock);
+ 	err = drm_mm_insert_node_generic(&vram->mm, &block->node,
+@@ -229,3 +231,17 @@ size_t gs_vram_block_size(const struct gs_vram_block *block)
+ {
+ 	return block ? block->size : 0;
+ }
++
++/**
++ * gs_vram_block_fbw - FRAME/DISPFB buffer width of a VRAM allocation
++ * @block: VRAM allocation
++ *
++ * The FBW field counts 64-pixel units, which is also the allocation's page
++ * column count.
++ *
++ * Return: buffer width in 64-pixel units, or zero without an allocation
++ */
++u32 gs_vram_block_fbw(const struct gs_vram_block *block)
++{
++	return block ? block->fbw : 0;
++}
+diff --git a/drivers/gpu/drm/gs/gs_vram.h b/drivers/gpu/drm/gs/gs_vram.h
+index 54319d0cf..3b2444538 100644
+--- a/drivers/gpu/drm/gs/gs_vram.h
++++ b/drivers/gpu/drm/gs/gs_vram.h
+@@ -29,6 +29,7 @@ size_t gs_vram_free_size(struct gs_vram *vram);
+ u32 gs_vram_block_page(const struct gs_vram_block *block);
+ u32 gs_vram_block_block(const struct gs_vram_block *block);
+ size_t gs_vram_block_size(const struct gs_vram_block *block);
++u32 gs_vram_block_fbw(const struct gs_vram_block *block);
+ bool gs_vram_block_fits(const struct gs_vram_block *block,
+ 			enum gs_psm psm, u32 width, u32 height);
+ 
+diff --git a/drivers/ps2/gif.c b/drivers/ps2/gif.c
+index a93bbbd54..b5dea607c 100644
+--- a/drivers/ps2/gif.c
++++ b/drivers/ps2/gif.c
+@@ -20,6 +20,7 @@
+ #include <linux/types.h>
+ #include <linux/uaccess.h>
+ #include <linux/vmalloc.h>
++#include <linux/wait.h>
+ 
+ #include <asm/cacheflush.h>
+ #include <asm/io.h>
+@@ -62,6 +63,8 @@ bool gif_busy(void)
+ EXPORT_SYMBOL_GPL(gif_busy);
+ 
+ static DEFINE_MUTEX(gif_submit_mutex);
++static atomic_t gif_inflight = ATOMIC_INIT(0);
++static DECLARE_WAIT_QUEUE_HEAD(gif_completion_wq);
+ 
+ bool gif_wait(void)
+ {
+@@ -74,7 +77,63 @@ bool gif_wait(void)
+ }
+ EXPORT_SYMBOL_GPL(gif_wait);
+ 
+-int gif_submit(union gif_data *base_package, size_t package_count)
++/**
++ * gif_dma_pending - are GIF DMA transfers still in flight?
++ *
++ * Return: %true if at least one asynchronous transfer has not completed
++ */
++bool gif_dma_pending(void)
++{
++	return atomic_read(&gif_inflight) > 0;
++}
++EXPORT_SYMBOL_GPL(gif_dma_pending);
++
++/**
++ * gif_wait_idle - wait for all asynchronous GIF transfers to complete
++ * @timeout_ms: timeout in milliseconds
++ *
++ * Return: 0 when idle, -ETIMEDOUT on timeout
++ */
++int gif_wait_idle(unsigned int timeout_ms)
++{
++	if (!gif_dma_pending())
++		return 0;
++
++	if (!wait_event_timeout(gif_completion_wq, !gif_dma_pending(),
++				msecs_to_jiffies(timeout_ms)))
++		return -ETIMEDOUT;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(gif_wait_idle);
++
++/**
++ * gif_irq_complete - account for a completed GIF DMA transfer
++ *
++ * Called from the DMA channel 2 interrupt handler. One interrupt is raised
++ * for each transfer submitted with the tag interrupt enable bit set.
++ */
++void gif_irq_complete(void)
++{
++	if (atomic_read(&gif_inflight) > 0)
++		atomic_dec(&gif_inflight);
++
++	wake_up_all(&gif_completion_wq);
++}
++EXPORT_SYMBOL_GPL(gif_irq_complete);
++
++/**
++ * gif_submit_async - start a GIF DMA transfer and return without waiting
++ * @base_package: physically contiguous packet buffer
++ * @package_count: number of 128-bit quadwords
++ *
++ * The buffer must remain untouched until the transfer completes, which the
++ * completion interrupt reports. Use gif_wait_idle() or gif_dma_pending() to
++ * observe completion.
++ *
++ * Return: 0 on success, otherwise a negative error number
++ */
++int gif_submit_async(union gif_data *base_package, size_t package_count)
+ {
+ 	const size_t size = package_count * sizeof(*base_package);
+ 	dma_addr_t madr;
+@@ -95,21 +154,17 @@ int gif_submit(union gif_data *base_package, size_t package_count)
+ 	madr = virt_to_phys(base_package);
+ 	dma_cache_wback((unsigned long)base_package, size);
+ 
++	atomic_inc(&gif_inflight);
++
+ 	outl(madr, DMAC_GIF_MADR);
+ 	outl(package_count, DMAC_GIF_QWC);
+-	outl(DMAC_CHCR_SENDN, DMAC_GIF_CHCR);
++	outl(DMAC_CHCR_SENDN_TIE, DMAC_GIF_CHCR);
+ 
+ out:
+ 	mutex_unlock(&gif_submit_mutex);
+ 	return err;
+ }
+-EXPORT_SYMBOL_GPL(gif_submit);
+-
+-void gif_write(union gif_data *base_package, size_t package_count)
+-{
+-	gif_submit(base_package, package_count);
+-}
+-EXPORT_SYMBOL_GPL(gif_write);
++EXPORT_SYMBOL_GPL(gif_submit_async);
+ 
+ static int __init gif_init(void)
+ {
+diff --git a/include/uapi/drm/gs_drm.h b/include/uapi/drm/gs_drm.h
+index e116b871f..8295a544c 100644
+--- a/include/uapi/drm/gs_drm.h
++++ b/include/uapi/drm/gs_drm.h
+@@ -4,10 +4,17 @@
+  *
+  * Copyright (C) 2026 Fredrik Noring
+  *
+- * The driver owns GS local memory, framebuffer/Z-buffer binding, scanout and
+- * the GIF/DMA path. User space submits validated GIF display lists and names
+- * VRAM resources symbolically; it never sees or supplies a physical GS
+- * address.
++ * The driver owns GS local memory, scanout and the GIF/DMA path.  User space
++ * binds GEM buffers to GS local memory once (DRM_GS_RESOURCE_CREATE), then
++ *
++ *   - submits validated GIF display lists for three-dimensional rendering
++ *     (DRM_GS_SUBMIT), and
++ *   - submits validated two-dimensional operations for EXA-style acceleration
++ *     (DRM_GS_ACCEL).
++ *
++ * Both submission paths are asynchronous: each returns when the display list
++ * has been handed to the DMA engine, and DRM_GS_WAIT_SEQ waits for a given
++ * sequence number.  User space never sees or supplies a physical GS address.
+  */
+ 
+ #ifndef _GS_DRM_H_
+@@ -21,6 +28,9 @@
+ #define DRM_GS_SUBMIT		0x02
+ #define DRM_GS_RESOURCE_CREATE	0x03
+ #define DRM_GS_RESOURCE_DESTROY	0x04
++#define DRM_GS_ACCEL		0x05
++#define DRM_GS_WAIT_SEQ		0x06
++#define DRM_GS_BO_MARK		0x07
+ 
+ enum drm_gs_param {
+ 	DRM_GS_PARAM_VRAM_SIZE		= 0,
+@@ -30,6 +40,40 @@ enum drm_gs_param {
+ 	DRM_GS_PARAM_SCANOUT_HEIGHT	= 4,
+ 	DRM_GS_PARAM_SCANOUT_FOURCC	= 5,
+ 	DRM_GS_PARAM_VU1		= 6,
++	/* Last sequence number known to have completed. */
++	DRM_GS_PARAM_SEQUENCE		= 7,
++};
++
++enum drm_gs_opcode {
++	DRM_GS_OP_UPLOAD	= 0,
++	DRM_GS_OP_DOWNLOAD	= 1,
++	DRM_GS_OP_COPY		= 2,
++	DRM_GS_OP_SOLID		= 3,
++	DRM_GS_OP_SPRITE	= 4,
++	DRM_GS_OP_DRAW		= 5,
++};
++
++/* Read back pixels from GS local memory into a bound buffer. */
++#define DRM_GS_OP_READBACK	DRM_GS_OP_DOWNLOAD
++
++/**
++ * enum drm_gs_copy_dir - COPY direction
++ *
++ * The value is the GS TRXPOS DIR field verbatim: the corner of the rectangle
++ * where the transfer starts.  For an overlapping copy the driver selects the
++ * corner opposite the destination offset, so that source pixels are read
++ * before the destination overwrites them.
++ *
++ * @DRM_GS_COPY_UL_LR: start at the upper left, proceed left to right
++ * @DRM_GS_COPY_LL_UR: start at the lower left, proceed left to right
++ * @DRM_GS_COPY_UR_LL: start at the upper right, proceed right to left
++ * @DRM_GS_COPY_LR_UL: start at the lower right, proceed right to left
++ */
++enum drm_gs_copy_dir {
++	DRM_GS_COPY_UL_LR	= 0,
++	DRM_GS_COPY_LL_UR	= 1,
++	DRM_GS_COPY_UR_LL	= 2,
++	DRM_GS_COPY_LR_UL	= 3,
+ };
+ 
+ struct drm_gs_get_param {
+@@ -44,31 +88,44 @@ struct drm_gs_wait_bo {
+ };
+ 
+ /**
+- * struct drm_gs_resource_create - register a GEM buffer as a GS VRAM resource
++ * struct drm_gs_resource_create - bind a GEM buffer to GS local memory
+  * @bo_handle: dumb GEM buffer handle
+- * @width: resource width in pixels
+- * @height: resource height in pixels
+- * @psm: GS pixel storage mode
+- * @tbw: texture base width in 64-pixel units, 0 to derive from @width
++ * @flags: DRM_GS_RESOURCE_* flags
++ * @width: visible width in pixels
++ * @height: visible height in pixels
++ * @psm: GS pixel storage mode, an enum gs_psm value
++ * @tbw: buffer width in 64-pixel units, 0 to derive from @pitch
++ * @pitch: row stride in bytes, 0 to derive from @width
+  * @clut_psm: CLUT pixel storage mode, 0 for no CLUT
+  * @clut_entries: number of CLUT entries
+- * @flags: reserved, must be zero
++ * @vram_offset: out, byte offset of the allocation in GS local memory
++ * @vram_size: out, size of the allocation in bytes
++ *
++ * The driver allocates a page-aligned GS local-memory block wide enough for
++ * @pitch and tall enough for @height, and remembers the geometry for scanout,
++ * texture addressing and later submission operations.  A buffer can be bound
++ * only once; bind it again with the same geometry to query the allocation.
+  *
+- * The driver allocates the resource's GS local-memory block(s) and keeps
+- * their addresses private. Display-list TEX0/BITBLTBUF fields refer to the
+- * resource by its index in &drm_gs_submit.res_handles.
++ * Display-list TEX0/BITBLTBUF fields refer to a bound buffer by its index in
++ * &drm_gs_submit.res_handles; the driver patches in the block address.
+  */
+ struct drm_gs_resource_create {
+ 	__u32 bo_handle;
++	__u32 flags;
+ 	__u32 width;
+ 	__u32 height;
+ 	__u32 psm;
+ 	__u32 tbw;
++	__u32 pitch;
+ 	__u32 clut_psm;
+ 	__u32 clut_entries;
+-	__u32 flags;
++	__u32 vram_offset;
++	__u32 vram_size;
+ };
+ 
++/* The buffer is GPU-resident: do not upload it on plane updates. */
++#define DRM_GS_RESOURCE_SCANOUT		(1 << 0)
++
+ /**
+  * struct drm_gs_submit - validated GIF display-list submission
+  * @cmd_handle: GEM buffer containing 128-bit GIF packets
+@@ -76,14 +133,20 @@ struct drm_gs_resource_create {
+  * @cmd_qwords: number of 128-bit quadwords to execute
+  * @res_count: number of entries in @res_handles
+  * @res_handles: user pointer to __u32 GEM handles (resources, in slot order)
+- * @flags: reserved, must be zero
+- * @sequence: out, monotonically increasing submission sequence
++ * @flags: DRM_GS_SUBMIT_* flags
++ * @sequence: out, sequence number of the last DMA kick of this submission
++ * @target_handle: render target GEM handle, 0 for the scanout framebuffer
++ * @zbuf_handle: depth buffer GEM handle, 0 for no depth buffer
+  *
+  * TEX0 TBP and BITBLTBUF SBP/DBP fields that carry the symbolic marker
+  * 0x2000, and TEX0 CBP with marker 0x1000, are replaced by the driver with
+- * the resource slot's VRAM block address. Unmarked TEX0 addresses, unmarked
++ * the resource slot's VRAM block address.  Unmarked TEX0 addresses, unmarked
+  * BITBLTBUF transfer addresses, FRAME/ZBUF writes and the privileged GS
+  * registers are rejected.
++ *
++ * FRAME is bound to @target_handle and ZBUF to @zbuf_handle before the
++ * display list is executed, so a three-dimensional client renders into its
++ * own buffers rather than into the scanout framebuffer.
+  */
+ struct drm_gs_submit {
+ 	__u32 cmd_handle;
+@@ -93,8 +156,80 @@ struct drm_gs_submit {
+ 	__u64 res_handles;
+ 	__u32 flags;
+ 	__u32 sequence;
++	__u32 target_handle;
++	__u32 zbuf_handle;
++};
++
++/* Wait for the submission to complete before returning. */
++#define DRM_GS_SUBMIT_SYNC		(1 << 0)
++
++/**
++ * struct drm_gs_accel - validated two-dimensional drawing operation
++ * @op: DRM_GS_OP_* operation
++ * @flags: reserved, must be zero
++ * @bo_handle: destination GEM handle
++ * @src_handle: source GEM handle, for DRM_GS_OP_COPY
++ * @x: destination X coordinate
++ * @y: destination Y coordinate
++ * @src_x: source X coordinate in the source buffer
++ * @src_y: source Y coordinate in the source buffer
++ * @width: rectangle width in pixels
++ * @height: rectangle height in pixels
++ * @color: fill colour for DRM_GS_OP_SOLID, 0xAABBGGRR
++ * @dir: DRM_GS_COPY_* direction for DRM_GS_OP_COPY
++ *
++ * UPLOAD copies a rectangle from the destination buffer's CPU mapping into
++ * its GS local-memory block, READBACK reads it back, COPY copies between two
++ * bound buffers entirely in GS local memory, and SOLID fills a rectangle.
++ */
++struct drm_gs_accel {
++	__u32 op;
++	__u32 flags;
++	__u32 bo_handle;
++	__u32 src_handle;
++	__s32 x;
++	__s32 y;
++	__s32 src_x;
++	__s32 src_y;
++	__u32 width;
++	__u32 height;
++	__u32 color;
++	__u32 dir;
++};
++
++/**
++ * struct drm_gs_wait_seq - wait for a submission sequence number
++ * @sequence: sequence number returned by DRM_GS_SUBMIT
++ * @timeout_ns: timeout in nanoseconds, 0 to wait indefinitely
++ */
++struct drm_gs_wait_seq {
++	__u32 sequence;
++	__u32 __pad;
++	__u64 timeout_ns;
+ };
+ 
++/**
++ * struct drm_gs_bo_mark - change the residency state of a bound buffer
++ * @handle: GEM buffer handle
++ * @flags: DRM_GS_BO_* flags
++ */
++struct drm_gs_bo_mark {
++	__u32 handle;
++	__u32 flags;
++};
++
++/* The buffer's GS local-memory contents are authoritative; skip uploads. */
++#define DRM_GS_BO_GPU_RESIDENT		(1 << 0)
++/* The buffer's CPU mapping was modified; upload it on the next plane update. */
++#define DRM_GS_BO_CPU_DIRTY		(1 << 1)
++
++/* GS pixel storage modes, matching enum gs_psm in uapi/asm/gs.h. */
++#define DRM_GS_PSM_CT32		0x00
++#define DRM_GS_PSM_CT16		0x02
++#define DRM_GS_PSM_Z32		0x30
++#define DRM_GS_PSM_Z24		0x31
++#define DRM_GS_PSM_Z16		0x32
++
+ #define DRM_IOCTL_GS_GET_PARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_GET_PARAM, \
+ 					 struct drm_gs_get_param)
+ #define DRM_IOCTL_GS_WAIT_BO	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_WAIT_BO, \
+@@ -109,6 +244,12 @@ struct drm_gs_submit {
+ 				DRM_IOWR(DRM_COMMAND_BASE + \
+ 					 DRM_GS_RESOURCE_DESTROY, \
+ 					 struct drm_gs_resource_create)
++#define DRM_IOCTL_GS_ACCEL	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_ACCEL, \
++					 struct drm_gs_accel)
++#define DRM_IOCTL_GS_WAIT_SEQ	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_WAIT_SEQ, \
++					 struct drm_gs_wait_seq)
++#define DRM_IOCTL_GS_BO_MARK	DRM_IOWR(DRM_COMMAND_BASE + DRM_GS_BO_MARK, \
++					 struct drm_gs_bo_mark)
+ 
+ /* Symbolic resource marker in TEX0/BITBLTBUF address fields. */
+ #define GS_RES_MARK		0x2000

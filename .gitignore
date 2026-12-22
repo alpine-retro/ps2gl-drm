@@ -14,3 +14,6 @@ prebuilddone
 
 # CMake
 build/
+
+# pcsx2 debug
+pcsx2/
